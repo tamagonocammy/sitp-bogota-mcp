@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sitp-bogota-mcp"
+version = "0.1.0"
+description = "Servidor MCP con los datos abiertos del SITP y TransMilenio de Bogotá (GTFS oficial)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Millie" }]
+requires-python = ">=3.10"
+keywords = ["mcp", "bogota", "transmilenio", "sitp", "gtfs", "colombia"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Natural Language :: Spanish",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = [
+    "mcp>=2.0,<3",
+    "gtfs-realtime-bindings>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+sitp-mcp = "sitp_mcp.server:main"
+sitp-mcp-update = "sitp_mcp.gtfs_db:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sitp_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

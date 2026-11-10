@@ -1,0 +1,123 @@
+"""GTFS miniatura inventado para probar sin red.
+
+Mapa (todo cerca de Kennedy, coordenadas aproximadas):
+
+  Estación S (vagón S1) ──B1──▶ Estación T (T1) ──B1──▶ Estación U (U1, terminal)
+  Paradero A ──10-1──▶ B ──10-1──▶ C      (C y D están a ~100 m)
+  Paradero D ──Z2──▶ E
+  Ruta CV1 (solo domingos y festivos): A ──▶ E directo
+  Cable K1 ──TC1──▶ K2 (por frecuencia, cada 10 min de 05:00 a 08:00)
+"""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+import pytest
+
+FILES = {
+    "agency.txt": """agency_id,agency_name,agency_url,agency_timezone
+1,Transmilenio-Troncal,http://x,America/Bogota
+3,Zonal-Urbano,http://x,America/Bogota
+7,TransMiCable,http://x,America/Bogota
+""",
+    "stops.txt": """stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type,parent_station
+S,,Estación Sol,4.6300,-74.1500,1,
+S1,F001,Sol T1,4.6300,-74.1500,0,S
+T,,Estación Trébol,4.6400,-74.1400,1,
+T1,F002,Trébol T1,4.6400,-74.1400,0,T
+U,,Estación Universo,4.6500,-74.1300,1,
+U1,F003,Universo T1,4.6500,-74.1300,0,U
+A,001A01_TM,Br. Alamos,4.6200,-74.1600,0,
+B,002A01_TM,Cll 38 Sur - Kr 78,4.6220,-74.1580,0,
+C,003A01_TM,Plaza Central,4.6240,-74.1560,0,
+D,004A01_TM,Plaza Central Frente,4.6248,-74.1560,0,
+E,005A01_TM,Hospital Kennedy,4.6400,-74.1700,0,
+K1,,Cable Estación 1,4.5000,-74.1300,0,
+K2,,Cable Estación 2,4.5100,-74.1400,0,
+""",
+    "routes.txt": """route_id,agency_id,route_short_name,route_long_name,route_type,route_color
+R1,1,B1,Universo,3,ff0000
+R2,3,10-1,Plaza Central,3,0000ff
+R3,3,Z2,Hospital Kennedy,3,0000ff
+R4,7,TC1,Cable,6,ffffff
+R5,3,11,Otra ruta,3,0000ff
+R6,3,CV1,Hospital Kennedy Ciclovía,3,0000ff
+""",
+    "trips.txt": """route_id,service_id,trip_id,trip_headsign
+R1,1,b1_0700,
+R1,1,b1_0710,
+R1,1,b1_2420,
+R1,4,b1_dom,
+R2,1,r2_0705,
+R3,1,z2_0730,
+R4,1,cable,
+R5,1,r5,
+R6,4,cv1,
+""",
+    "stop_times.txt": """trip_id,arrival_time,departure_time,stop_id,stop_sequence
+b1_0700,07:00:00,07:00:00,S1,1
+b1_0700,07:08:00,07:08:00,T1,2
+b1_0700,07:15:00,07:15:00,U1,3
+b1_0710,07:10:00,07:10:00,S1,1
+b1_0710,07:18:00,07:18:00,T1,2
+b1_0710,07:25:00,07:25:00,U1,3
+b1_2420,24:20:00,24:20:00,S1,1
+b1_2420,24:28:00,24:28:00,T1,2
+b1_2420,24:35:00,24:35:00,U1,3
+b1_dom,09:00:00,09:00:00,S1,1
+b1_dom,09:08:00,09:08:00,T1,2
+b1_dom,09:15:00,09:15:00,U1,3
+r2_0705,07:05:00,07:05:00,A,1
+r2_0705,07:10:00,07:10:00,B,2
+r2_0705,07:15:00,07:15:00,C,3
+z2_0730,07:30:00,07:30:00,D,1
+z2_0730,07:45:00,07:45:00,E,2
+cable,05:00:00,05:00:00,K1,1
+cable,05:06:00,05:06:00,K2,2
+r5,10:00:00,10:00:00,E,1
+r5,10:10:00,10:10:00,A,2
+cv1,08:00:00,08:00:00,A,1
+cv1,08:20:00,08:20:00,E,2
+""",
+    "frequencies.txt": """trip_id,start_time,end_time,headway_secs
+cable,05:00:00,08:00:00,600
+""",
+    "calendar.txt": """service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+1,1,1,1,1,1,0,0,20260101,20261231
+4,0,0,0,0,0,0,1,20260101,20261231
+""",
+    "calendar_dates.txt": """service_id,date,exception_type
+1,20261117,2
+4,20261117,1
+""",
+    "feed_info.txt": """feed_publisher_name,feed_version
+Test,99
+""",
+}
+
+
+@pytest.fixture(scope="session")
+def gtfs_zip(tmp_path_factory) -> Path:
+    path = tmp_path_factory.mktemp("gtfs") / "mini.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, content in FILES.items():
+            zf.writestr(name, content)
+    return path
+
+
+@pytest.fixture(scope="session")
+def db_file(gtfs_zip, tmp_path_factory) -> Path:
+    from sitp_mcp.gtfs_db import build_db
+
+    out = tmp_path_factory.mktemp("db") / "sitp.sqlite"
+    return build_db(gtfs_zip, out, source_url="test", feed_date="20261027")
+
+
+@pytest.fixture()
+def transit(db_file):
+    from sitp_mcp.realtime import RealtimeClient
+    from sitp_mcp.transit import Transit
+
+    return Transit(db_file, realtime=RealtimeClient(url=""))

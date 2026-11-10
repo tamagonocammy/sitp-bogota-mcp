@@ -1,0 +1,175 @@
+from datetime import datetime
+
+import pytest
+
+from sitp_mcp import transit as transit_mod
+from sitp_mcp.realtime import RealtimeClient
+from sitp_mcp.text import normalize, route_key
+from sitp_mcp.transit import BOGOTA, NotFound, Transit, parse_when
+
+TUESDAY = "2026-11-10"
+HOLIDAY_TUESDAY = "2026-11-17"
+
+
+def test_text_helpers():
+    assert normalize("Cll 38 Sur - Kr 78") == "calle 38 sur carrera 78"
+    assert normalize("Estación Álamos") == "estacion alamos"
+    assert route_key("b 72") == route_key("B72")
+    assert route_key("1-1") != route_key("11")
+
+
+def test_parse_when_12h_clock():
+    assert parse_when(TUESDAY, "6:15 pm").strftime("%H:%M") == "18:15"
+    assert parse_when(TUESDAY, "12:05 am").strftime("%H:%M") == "00:05"
+    with pytest.raises(ValueError):
+        parse_when(TUESDAY, "mañana")
+
+
+def test_build_counts(transit):
+    info = transit.info()
+    assert info["estaciones"] == 3
+    assert info["paraderos"] == 10
+    assert info["rutas"] == 6
+
+
+def test_search_groups_vagones_under_station(transit):
+    res = transit.search_stops("sol")
+    assert res[0]["id"] == "S" and res[0]["tipo"] == "estación"
+    assert res[0]["rutas"] == ["B1"]
+    assert transit.search_stops("F002")[0]["id"] == "T1"   # código exacto
+    assert transit.search_stops("calle 38")[0]["id"] == "B"  # abreviatura Cll
+    assert transit.search_stops("nada que ver") == []
+
+
+def test_nearby(transit):
+    res = transit.nearby_stops(4.6241, -74.1560, radius_m=200)
+    assert [r["id"] for r in res][:2] == ["C", "D"]
+    assert res[0]["distancia_m"] < 20
+
+
+def test_routes_at_stop_excludes_terminal(transit):
+    res = transit.routes_at_stop("Universo")
+    assert res["rutas"] == []
+    assert [r["ruta"] for r in res["rutas_que_solo_terminan_aqui"]] == ["B1"]
+
+
+def test_route_info(transit):
+    info = transit.route_info("b1")["sentidos_o_variantes"][0]
+    assert [p["id"] for p in info["recorrido"]] == ["S1", "T1", "U1"]
+    assert info["duracion_aprox_min"] == 15
+    weekday = next(h for h in info["horario"] if h["dias"] == "lunes a viernes")
+    assert weekday["primer_bus"] == "07:00" and weekday["salidas"] == 3
+    sunday = next(h for h in info["horario"] if h["dias"].startswith("domingos"))
+    assert sunday["dias"] == "domingos y festivos"
+    with pytest.raises(NotFound):
+        transit.route_info("Z999")
+    # '11' no debe confundirse con '1-1' ni con '10-1'
+    assert transit.find_routes("11") == ["R5"]
+
+
+def test_next_departures_weekday(transit):
+    res = transit.next_departures("Estación Sol", fecha=TUESDAY, hora="06:55")
+    assert [(d["ruta"], d["hora"]) for d in res["proximos"]] == [("B1", "07:00"), ("B1", "07:10")]
+    assert all(d["fuente"] == "horario programado" for d in res["proximos"])
+
+
+def test_next_departures_skips_terminal(transit):
+    res = transit.next_departures("Universo", fecha=TUESDAY, hora="07:00")
+    assert res["proximos"] == []
+
+
+def test_holiday_uses_sunday_service(transit):
+    res = transit.next_departures("Sol", fecha=HOLIDAY_TUESDAY, hora="06:55", ventana_min=180)
+    assert [d["hora"] for d in res["proximos"]] == ["09:00"]
+
+
+def test_after_midnight_trip(transit):
+    # El viaje 24:20 del lunes sale el martes a las 00:20.
+    res = transit.next_departures("Sol", fecha=TUESDAY, hora="00:10")
+    assert [d["hora"] for d in res["proximos"]] == ["00:20"]
+
+
+def test_frequency_based_cable(transit):
+    res = transit.next_departures("Cable Estación 1", fecha=TUESDAY, hora="07:00",
+                                  ventana_min=30, limite=10)
+    horas = [d["hora"] for d in res["proximos"]]
+    assert horas == ["07:00", "07:10", "07:20"]  # máx. 3 por ruta para dar espacio a otras
+    assert "cada 600 s" in res["proximos"][0]["nota"]
+
+
+def test_plan_direct(transit):
+    res = transit.plan_trip("Sol", "Universo", fecha=TUESDAY, hora="06:50")
+    best = res["opciones"][0]
+    assert best["transbordos"] == 0
+    assert best["tramos"][0]["ruta"] == "B1"
+    assert best["tramos"][0]["min_en_bus"] == 15
+    assert best["tramos"][0]["proxima_salida_programada"] == "07:00"
+
+
+def test_plan_with_transfer_and_walk(transit):
+    res = transit.plan_trip("Br. Alamos", "Hospital Kennedy", fecha=TUESDAY, hora="07:00")
+    best = res["opciones"][0]
+    assert best["transbordos"] == 1
+    assert [t["ruta"] for t in best["tramos"]] == ["10-1", "Z2"]
+    assert best["caminar_en_transbordo_min"] >= 1
+
+
+def test_plan_from_coordinates(transit):
+    res = transit.plan_trip("4.6301,-74.1501", "Trébol", fecha=TUESDAY, hora="06:50")
+    assert res["opciones"][0]["tramos"][0]["ruta"] == "B1"
+    assert res["opciones"][0]["caminar_al_inicio_min"] >= 1
+
+
+def test_plan_no_route(transit):
+    res = transit.plan_trip("Cable Estación 1", "Hospital Kennedy", fecha=TUESDAY, hora="07:00")
+    assert res["opciones"] == []
+
+
+def test_realtime_overrides_schedule(db_file, tmp_path, monkeypatch):
+    from google.transit import gtfs_realtime_pb2 as rt
+
+    feed = rt.FeedMessage()
+    feed.header.gtfs_realtime_version = "2.0"
+    feed.header.timestamp = 1
+    e = feed.entity.add(id="1")
+    e.trip_update.trip.trip_id = "b1_0700"
+    stu = e.trip_update.stop_time_update.add(stop_id="S1")
+    stu.departure.time = int(datetime(2026, 11, 10, 7, 4, tzinfo=BOGOTA).timestamp())
+    e2 = feed.entity.add(id="2")
+    e2.trip_update.trip.trip_id = "b1_0710"
+    e2.trip_update.trip.schedule_relationship = rt.TripDescriptor.CANCELED
+    pb = tmp_path / "tu.pb"
+    pb.write_bytes(feed.SerializeToString())
+
+    monkeypatch.setattr(transit_mod, "bogota_now",
+                        lambda: datetime(2026, 11, 10, 6, 58, tzinfo=BOGOTA))
+    t = Transit(db_file, realtime=RealtimeClient(url=pb.as_uri()))
+    res = t.next_departures("Sol")
+    assert res["tiempo_real"] == "disponible"
+    assert [(d["hora"], d["fuente"]) for d in res["proximos"]] == [("07:04", "tiempo real")]
+
+
+def test_realtime_failure_falls_back(db_file, tmp_path, monkeypatch):
+    bad = tmp_path / "bad.pb"
+    bad.write_bytes(b"<html>500 - Internal server error</html>")
+    monkeypatch.setattr(transit_mod, "bogota_now",
+                        lambda: datetime(2026, 11, 10, 6, 58, tzinfo=BOGOTA))
+    t = Transit(db_file, realtime=RealtimeClient(url=bad.as_uri()))
+    res = t.next_departures("Sol")
+    assert res["tiempo_real"].startswith("no disponible")
+    assert res["proximos"][0]["fuente"] == "horario programado"
+
+
+def test_plan_ignores_routes_not_running_that_day(transit):
+    weekday = transit.plan_trip("Br. Alamos", "Hospital Kennedy", fecha=TUESDAY, hora="07:00")
+    assert "CV1" not in {t["ruta"] for o in weekday["opciones"] for t in o["tramos"]}
+    sunday = transit.plan_trip("Br. Alamos", "Hospital Kennedy", fecha="2026-11-15", hora="07:30")
+    assert sunday["opciones"][0]["tramos"][0]["ruta"] == "CV1"
+    assert sunday["opciones"][0]["transbordos"] == 0
+
+
+def test_plan_ignores_routes_outside_operating_hours(transit):
+    late = transit.plan_trip("Sol", "Universo", fecha=TUESDAY, hora="23:30")
+    assert late["opciones"][0]["tramos"][0]["proxima_salida_programada"] == "00:20"
+    night = transit.plan_trip("Sol", "Universo", fecha=TUESDAY, hora="03:00")
+    assert night["opciones"] == []
