@@ -7,6 +7,11 @@ Mapa (todo cerca de Kennedy, coordenadas aproximadas):
   Paradero D ──Z2──▶ E
   Ruta CV1 (solo domingos y festivos): A ──▶ E directo
   Cable K1 ──TC1──▶ K2 (por frecuencia, cada 10 min de 05:00 a 08:00)
+  Alimentador circular L9: A ──▶ B ──▶ A (empieza y termina en A)
+  Ruta Q5: B ──▶ C (sirve para un transbordo absurdo con 10-1, que ya va directo)
+  Ruta Z2 tiene dos route_id (R3 y R8), como pasa en el GTFS real
+  Ruta Z9: A ──▶ E directo pero en 3 horas (un rodeo que no vale la pena)
+  "Hospital Sur" no tiene rutas y está lejos (prueba el orden de búsqueda)
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ import pytest
 FILES = {
     "agency.txt": """agency_id,agency_name,agency_url,agency_timezone
 1,Transmilenio-Troncal,http://x,America/Bogota
+2,Alimentador,http://x,America/Bogota
 3,Zonal-Urbano,http://x,America/Bogota
 7,TransMiCable,http://x,America/Bogota
 """,
@@ -36,6 +42,7 @@ D,004A01_TM,Plaza Central Frente,4.6248,-74.1560,0,
 E,005A01_TM,Hospital Kennedy,4.6400,-74.1700,0,
 K1,,Cable Estación 1,4.5000,-74.1300,0,
 K2,,Cable Estación 2,4.5100,-74.1400,0,
+H,900A01_TM,Hospital Sur,4.7000,-74.0500,0,
 """,
     "routes.txt": """route_id,agency_id,route_short_name,route_long_name,route_type,route_color
 R1,1,B1,Universo,3,ff0000
@@ -44,6 +51,10 @@ R3,3,Z2,Hospital Kennedy,3,0000ff
 R4,7,TC1,Cable,6,ffffff
 R5,3,11,Otra ruta,3,0000ff
 R6,3,CV1,Hospital Kennedy Ciclovía,3,0000ff
+R7,2,L9,Circular Alamos,3,00ff00
+R8,3,Z2,Hospital Kennedy,3,0000ff
+R9,3,Q5,Plaza Central,3,0000ff
+R10,3,Z9,Hospital Kennedy por el Rodeo,3,0000ff
 """,
     "trips.txt": """route_id,service_id,trip_id,trip_headsign
 R1,1,b1_0700,
@@ -55,6 +66,11 @@ R3,1,z2_0730,
 R4,1,cable,
 R5,1,r5,
 R6,4,cv1,
+R7,1,l9_a,
+R7,1,l9_b,
+R8,1,z2b_0740,
+R9,1,q5_0712,
+R10,1,z9_0702,
 """,
     "stop_times.txt": """trip_id,arrival_time,departure_time,stop_id,stop_sequence
 b1_0700,07:00:00,07:00:00,S1,1
@@ -80,6 +96,18 @@ r5,10:00:00,10:00:00,E,1
 r5,10:10:00,10:10:00,A,2
 cv1,08:00:00,08:00:00,A,1
 cv1,08:20:00,08:20:00,E,2
+l9_a,07:00:00,07:00:00,A,1
+l9_a,07:10:00,07:10:00,B,2
+l9_a,07:20:00,07:20:00,A,3
+l9_b,07:20:00,07:20:00,A,1
+l9_b,07:30:00,07:30:00,B,2
+l9_b,07:40:00,07:40:00,A,3
+z2b_0740,07:40:00,07:40:00,D,1
+z2b_0740,07:55:00,07:55:00,E,2
+q5_0712,07:12:00,07:12:00,B,1
+q5_0712,07:16:00,07:16:00,C,2
+z9_0702,07:02:00,07:02:00,A,1
+z9_0702,10:02:00,10:02:00,E,2
 """,
     "frequencies.txt": """trip_id,start_time,end_time,headway_secs
 cable,05:00:00,08:00:00,600

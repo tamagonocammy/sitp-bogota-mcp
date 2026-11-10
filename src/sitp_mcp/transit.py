@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
+from .gtfs_db import readonly_uri
 from .realtime import RealtimeClient
 from .text import haversine_m, normalize, route_key, secs_to_hhmm, walk_minutes
 
@@ -19,6 +20,8 @@ WALK_SPEED = 1.25            # m/s (~4.5 km/h)
 TRANSFER_PENALTY = 6 * 60    # espera + fricción estimada por transbordo
 MAX_TRANSFER_WALK = 300      # metros entre paraderos para hacer transbordo
 ORIGIN_RADIUS = 600          # metros alrededor de una coordenada de origen/destino
+SLOW_FACTOR = 1.5            # no ofrecer opciones que tarden más de 1.5× la mejor...
+SLOW_MARGIN = 15 * 60        # ...salvo que la diferencia sea de menos de 15 min
 
 AGENCY_LABEL = {
     "1": "TransMilenio troncal",
@@ -56,6 +59,7 @@ class Place:
     stops: dict[str, float]
     kind: str
     alternatives: list[str] = field(default_factory=list)
+    note: str | None = None
 
 
 def bogota_now() -> datetime:
@@ -81,9 +85,14 @@ def parse_when(fecha: str | None, hora: str | None) -> datetime:
     return datetime.combine(d, t).replace(tzinfo=BOGOTA)
 
 
+def _service_hhmm(secs: int) -> str:
+    """Hora del día de servicio; las de 24:00 en adelante son de la madrugada siguiente."""
+    return secs_to_hhmm(secs) + (" (día siguiente)" if secs >= 86400 else "")
+
+
 class Transit:
     def __init__(self, db_file: Path | str, realtime: RealtimeClient | None = None):
-        self.con = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, check_same_thread=False)
+        self.con = sqlite3.connect(readonly_uri(db_file), uri=True, check_same_thread=False)
         self.realtime = realtime or RealtimeClient()
         self.meta = dict(self.con.execute("SELECT key, value FROM meta"))
         self.agencies = dict(self.con.execute("SELECT agency_id, name FROM agencies"))
@@ -116,6 +125,15 @@ class Transit:
         for pid, sid, first, last in self.con.execute(
                 "SELECT pattern_id, service_id, first_dep, last_dep FROM pattern_service"):
             self.pattern_service[pid].append((sid, first, last))
+        # Viajes que salen de cada paradero (sin contar donde terminan): sirve para
+        # preferir, ante nombres ambiguos, el paradero con más servicio.
+        self.stop_weight: dict[str, int] = defaultdict(int)
+        for sid, pats in self.stop_patterns.items():
+            for pid, idx in pats:
+                if idx < len(self.pattern_stops[pid]) - 1:
+                    self.stop_weight[sid] += self.pattern_trips[pid]
+        for sid, kids in self.children.items():
+            self.stop_weight[sid] = sum(self.stop_weight.get(k, 0) for k in kids)
         self.freq_trips = {r[0] for r in self.con.execute("SELECT DISTINCT trip_idx FROM frequencies")}
         # Rejilla espacial (~220 m) para buscar paraderos cercanos rápido.
         self._grid: dict[tuple[int, int], list[str]] = defaultdict(list)
@@ -212,6 +230,7 @@ class Transit:
                 0 if s.norm == nq else 1 if s.norm.startswith(nq) else
                 2 if all(t in words for t in tokens) else 3,
                 0 if s.location_type == 1 else 1,
+                -self.stop_weight.get(s.stop_id, 0),
                 len(s.norm),
             )
             scored.append((score, s))
@@ -253,6 +272,16 @@ class Transit:
             raise NotFound(f"No encontré ningún paradero o estación que coincida con «{ref}».")
         return self.stops[hits[0]["id"]]
 
+    def _match_note(self, ref: str, s: Stop) -> str | None:
+        """Aviso si `ref` no es el id, el código ni el nombre exacto del paradero."""
+        ref = ref.strip()
+        shown = self.stops[s.parent] if s.parent else s
+        if (ref in (s.stop_id, shown.stop_id) or (s.code and s.code.lower() == ref.lower())
+                or normalize(ref) in (s.norm, shown.norm)):
+            return None
+        return (f"No hay un paradero o estación llamado exactamente «{ref}»; usé «{s.name}». "
+                "Si no es el que buscas, revisa otras_coincidencias o indica coordenadas.")
+
     def resolve_place(self, ref: str) -> Place:
         """Interpreta 'lat,lon', un id/código o un nombre de paradero/estación."""
         m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*", ref)
@@ -264,18 +293,20 @@ class Transit:
             return Place(label=f"{lat:.5f},{lon:.5f}", kind="coordenadas",
                          stops={sid: d for d, sid in near[:40]})
         s = self.resolve_stop(ref)
+        note = self._match_note(ref, s)
         alternatives = list(dict.fromkeys(
             f"{h['nombre']} (id {h['id']})" for h in self.search_stops(ref, limit=6)
             if h["id"] != s.stop_id))[:3]
         if s.location_type == 1:
-            return Place(label=s.name, kind="estación", alternatives=alternatives,
+            return Place(label=s.name, kind="estación", alternatives=alternatives, note=note,
                          stops={c: 0.0 for c in self.children.get(s.stop_id, [])})
         stops = {s.stop_id: 0.0}
         # El paradero del frente suele tener el mismo nombre: lo incluimos.
         for d, sid in self._near(s.lat, s.lon, 150):
             if self.stops[sid].norm == s.norm:
                 stops.setdefault(sid, d)
-        return Place(label=s.name, kind=self.stop_kind(s), stops=stops, alternatives=alternatives)
+        return Place(label=s.name, kind=self.stop_kind(s), stops=stops,
+                     alternatives=alternatives, note=note)
 
     # ------------------------------------------------------------------ rutas
     def routes_at_stop(self, ref: str) -> dict:
@@ -287,7 +318,8 @@ class Transit:
         summary = self._stop_summary(s)
         summary.pop("rutas", None)
         summary.pop("rutas_adicionales", None)
-        return {
+        note = self._match_note(ref, s)
+        return ({"aviso": note} if note else {}) | {
             "paradero": summary,
             "rutas": [self.route_label(r) for r in rids],
             "rutas_que_solo_terminan_aqui": [self.route_label(r) for r in terminal_only],
@@ -336,8 +368,8 @@ class Transit:
                     "FROM stop_times st JOIN trips t ON t.trip_idx = st.trip_idx "
                     "WHERE st.stop_id = ? AND t.pattern_id = ? GROUP BY t.service_id",
                     (first_stop, main)):
-                item = {"dias": self._service_label(sid), "primer_bus": secs_to_hhmm(first),
-                        "ultimo_bus": secs_to_hhmm(last), "salidas": n}
+                item = {"dias": self._service_label(sid), "primer_bus": _service_hhmm(first),
+                        "ultimo_bus": _service_hhmm(last), "salidas": n}
                 if n > 1:
                     item["frecuencia_promedio_min"] = max(1, round((last - first) / (n - 1) / 60))
                 schedule.append(item)
@@ -345,7 +377,7 @@ class Transit:
                     "SELECT f.trip_idx, f.start, f.end, f.headway FROM frequencies f "
                     "JOIN trips t ON t.trip_idx = f.trip_idx WHERE t.route_id = ? "
                     "ORDER BY f.start", (rid,)):
-                schedule.append({"desde": secs_to_hhmm(start), "hasta": secs_to_hhmm(end),
+                schedule.append({"desde": _service_hhmm(start), "hasta": _service_hhmm(end),
                                  "cada_seg": headway})
             variants.append(self.route_label(rid) | {
                 "route_id": rid,
@@ -391,19 +423,19 @@ class Transit:
                 continue
             smarks = ",".join("?" * len(services))
             rows = self.con.execute(
-                f"SELECT st.trip_idx, st.stop_id, st.dep, t.trip_id, t.route_id, t.pattern_id "
+                f"SELECT st.trip_idx, st.stop_id, st.dep, t.trip_id, t.route_id, "
+                f"st.seq = (SELECT MAX(x.seq) FROM stop_times x WHERE x.trip_idx = st.trip_idx) "
                 f"FROM stop_times st JOIN trips t ON t.trip_idx = st.trip_idx "
                 f"WHERE st.stop_id IN ({qmarks}) AND st.dep BETWEEN ? AND ? "
                 f"AND t.service_id IN ({smarks})",
                 (*stop_ids, lo, hi, *services))
-            for trip_idx, sid, dep, trip_id, rid, pid in rows:
+            for trip_idx, sid, dep, trip_id, rid, is_last in rows:
                 if trip_idx in self.freq_trips:
                     continue
                 if route_ids and rid not in route_ids:
                     continue
-                pst = self.pattern_stops[pid]
-                if pst[-1][0] == sid and pst[0][0] != sid:
-                    continue  # el bus termina aquí
+                if is_last:
+                    continue  # el bus termina aquí (también en rutas circulares)
                 out.append({"trip_id": trip_id, "stop_id": sid, "route_id": rid,
                             "when": base + timedelta(seconds=dep)})
             # Rutas por frecuencia (TransMiCable): generamos las salidas.
@@ -491,6 +523,8 @@ class Transit:
                                   "se muestran horarios programados")
         if not shown:
             out["nota"] = "No hay salidas programadas en esa ventana de tiempo."
+        if place.note:
+            out["aviso"] = place.note
         if place.alternatives:
             out["otras_coincidencias"] = place.alternatives
         return out
@@ -545,11 +579,14 @@ class Transit:
                     reach[sid] = (cost, pid, bidx, j, walk0)
 
         options: list[tuple[float, dict]] = []
+        short = lambda pid: self.routes[self.pattern_route[pid]]["short"]  # noqa: E731
 
         # 2) Directo: paradero del destino alcanzable en un solo bus.
+        direct_routes: set[str] = set()
         for sid, walk_end in d.stops.items():
             r = reach.get(sid)
             if r:
+                direct_routes.add(short(r[1]))
                 options.append((r[0] + walk_end / WALK_SPEED,
                                 {"legs": [(r[1], r[2], r[3])], "walk0": r[4], "walk_end": walk_end}))
 
@@ -562,20 +599,27 @@ class Transit:
                 tail = walk / WALK_SPEED + self.pattern_stops[pid][idx][1]
                 if pid not in alight or tail < alight[pid][1]:
                     alight[pid] = (idx, tail)
+        # Toda ruta que lleva del origen al destino sin transbordo cuenta como directa,
+        # aunque otra sea un poco más rápida: un transbordo que la usa no tiene sentido.
+        for pid, (bidx, _) in boarding.items():
+            if pid in alight and alight[pid][0] > bidx:
+                direct_routes.add(short(pid))
         best_transfer: dict[tuple[str, str], tuple[float, dict]] = {}
         for pid_b, (aidx, tail) in alight.items():
             pst_b = self.pattern_stops[pid_b]
-            route_b = self.pattern_route[pid_b]
+            route_b = short(pid_b)
+            if route_b in direct_routes:
+                continue
             for i in range(aidx):
                 t_sid, t_off = pst_b[i]
                 ride_b = tail - t_off
                 t_stop = self.stops[t_sid]
                 for walk_t, s_sid in self._near(t_stop.lat, t_stop.lon, MAX_TRANSFER_WALK):
                     r = reach.get(s_sid)
-                    if not r or self.pattern_route[r[1]] == route_b:
+                    if not r or short(r[1]) == route_b or short(r[1]) in direct_routes:
                         continue
                     total = r[0] + walk_t / WALK_SPEED + TRANSFER_PENALTY + ride_b
-                    key = (self.pattern_route[r[1]], route_b)
+                    key = (short(r[1]), route_b)
                     cur = best_transfer.get(key)
                     if cur is None or total < cur[0]:
                         best_transfer[key] = (total, {
@@ -585,26 +629,35 @@ class Transit:
                         })
         options.extend(best_transfer.values())
 
+        notes = {k: v for k, v in (("origen", o.note), ("destino", d.note)) if v}
+        aviso = {"aviso": " ".join(notes.values())} if notes else {}
         if not options:
-            return {"origen": o.label, "destino": d.label, "opciones": [],
-                    "nota": "No encontré rutas directas ni con un transbordo. "
-                            "Prueba con otro paradero cercano o con coordenadas."}
+            return aviso | {
+                "origen": o.label, "destino": d.label,
+                "consulta": when.strftime("%Y-%m-%d %H:%M"), "opciones": [],
+                "nota": "No encontré rutas directas ni con un transbordo que operen a esa hora "
+                        "(de noche puede hacer falta más de un transbordo). Prueba con otra "
+                        "hora, otro paradero cercano o coordenadas."}
 
         # Ordena: directas primero si no son mucho más lentas; sin rutas repetidas.
         def rank(opt):
             cost, plan = opt
             return cost + (0 if len(plan["legs"]) == 1 else 4 * 60)
 
+        ranked = sorted(options, key=rank)
+        # Descarta rodeos: opciones mucho más lentas que la mejor.
+        best = rank(ranked[0])
+        limit = max(best * SLOW_FACTOR, best + SLOW_MARGIN)
         chosen, seen = [], set()
-        for cost, plan in sorted(options, key=rank):
-            key = tuple(self.pattern_route[leg[0]] for leg in plan["legs"])
+        for cost, plan in (o for o in ranked if rank(o) <= limit):
+            key = tuple(short(leg[0]) for leg in plan["legs"])
             if key in seen:
                 continue
             seen.add(key)
             chosen.append(self._describe_plan(cost, plan, when))
             if len(chosen) >= max_opciones:
                 break
-        out = {"origen": o.label, "destino": d.label,
+        out = aviso | {"origen": o.label, "destino": d.label,
                "consulta": when.strftime("%Y-%m-%d %H:%M"), "opciones": chosen,
                "nota": "Tiempos estimados con el horario programado; no incluyen trancones "
                        "ni la espera exacta en el paradero."}

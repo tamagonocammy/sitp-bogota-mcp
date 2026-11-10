@@ -30,7 +30,7 @@ HUB_SEARCH_URL = (
     "https://datosabiertos-transmilenio.hub.arcgis.com/api/search/v1/"
     "collections/all/items?q=GTFS%20Est%C3%A1ticos&limit=100"
 )
-USER_AGENT = "sitp-bogota-mcp (+https://github.com/)"
+USER_AGENT = "sitp-bogota-mcp (+https://github.com/tamagonocammy/sitp-bogota-mcp)"
 SCHEMA_VERSION = 2
 
 
@@ -294,10 +294,15 @@ def _build_patterns(con: sqlite3.Connection) -> None:
         " AND t.service_id = pattern_service.service_id)")
 
 
+def readonly_uri(path: Path | str) -> str:
+    """URI de solo lectura válida también en Windows (file:///C:/...)."""
+    return Path(path).resolve().as_uri() + "?mode=ro"
+
+
 def schema_ok(path: Path) -> bool:
     """True si la base existe y fue construida con la versión de esquema actual."""
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con = sqlite3.connect(readonly_uri(path), uri=True)
         try:
             row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         finally:

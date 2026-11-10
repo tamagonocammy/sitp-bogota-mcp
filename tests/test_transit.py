@@ -28,8 +28,8 @@ def test_parse_when_12h_clock():
 def test_build_counts(transit):
     info = transit.info()
     assert info["estaciones"] == 3
-    assert info["paraderos"] == 10
-    assert info["rutas"] == 6
+    assert info["paraderos"] == 11
+    assert info["rutas"] == 10
 
 
 def test_search_groups_vagones_under_station(transit):
@@ -59,6 +59,8 @@ def test_route_info(transit):
     assert info["duracion_aprox_min"] == 15
     weekday = next(h for h in info["horario"] if h["dias"] == "lunes a viernes")
     assert weekday["primer_bus"] == "07:00" and weekday["salidas"] == 3
+    # El viaje de las 24:20 sale de madrugada: no debe parecer medianoche del mismo día.
+    assert weekday["ultimo_bus"] == "00:20 (día siguiente)"
     sunday = next(h for h in info["horario"] if h["dias"].startswith("domingos"))
     assert sunday["dias"] == "domingos y festivos"
     with pytest.raises(NotFound):
@@ -173,3 +175,44 @@ def test_plan_ignores_routes_outside_operating_hours(transit):
     assert late["opciones"][0]["tramos"][0]["proxima_salida_programada"] == "00:20"
     night = transit.plan_trip("Sol", "Universo", fecha=TUESDAY, hora="03:00")
     assert night["opciones"] == []
+
+
+# ---------------------------------------------------------------- bugs vistos en vivo
+
+
+def test_loop_route_arrival_is_not_a_departure(transit):
+    # L9 empieza y termina en A: la llegada de l9_a (07:20) no es una salida;
+    # solo debe aparecer la salida de l9_b a la misma hora, una sola vez.
+    res = transit.next_departures("Br. Alamos", ruta="L9", fecha=TUESDAY, hora="07:15")
+    assert [d["hora"] for d in res["proximos"]] == ["07:20"]
+
+
+def test_search_prefers_stops_with_service(transit):
+    # "Hospital Sur" es más corto pero no tiene rutas; "Hospital Kennedy" sí.
+    assert transit.search_stops("hospital")[0]["nombre"] == "Hospital Kennedy"
+
+
+def test_inexact_place_match_warns(transit):
+    res = transit.plan_trip("hospital", "Br. Alamos", fecha=TUESDAY, hora="09:55")
+    assert "Hospital Kennedy" in res["aviso"]
+    exact = transit.plan_trip("Hospital Kennedy", "Br. Alamos", fecha=TUESDAY, hora="09:55")
+    assert "aviso" not in exact
+
+
+def test_plan_drops_transfers_that_reuse_a_direct_route(transit):
+    # 10-1 va directo de A a C: "10-1 hasta B y luego Q5" es un transbordo absurdo.
+    res = transit.plan_trip("Br. Alamos", "Plaza Central", fecha=TUESDAY, hora="07:00")
+    assert [[t["ruta"] for t in o["tramos"]] for o in res["opciones"]] == [["10-1"]]
+
+
+def test_plan_options_are_not_repeated(transit):
+    # Z2 tiene dos route_id; la combinación 10-1 + Z2 debe salir una sola vez.
+    res = transit.plan_trip("Br. Alamos", "Hospital Kennedy", fecha=TUESDAY, hora="07:00")
+    combos = [tuple(t["ruta"] for t in o["tramos"]) for o in res["opciones"]]
+    assert combos.count(("10-1", "Z2")) == 1
+
+
+def test_plan_drops_much_slower_options(transit):
+    # Z9 es directa pero tarda 3 h; 10-1 + Z2 tarda ~40 min. El rodeo no se ofrece.
+    res = transit.plan_trip("Br. Alamos", "Hospital Kennedy", fecha=TUESDAY, hora="07:00")
+    assert "Z9" not in {t["ruta"] for o in res["opciones"] for t in o["tramos"]}
