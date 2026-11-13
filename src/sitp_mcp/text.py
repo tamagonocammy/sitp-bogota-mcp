@@ -42,6 +42,41 @@ def route_key(short_name: str) -> str:
     return re.sub(r"[\s.]+", "", s)
 
 
+# Rutas zonales publicadas en pareja: un solo route_short_name ("HK635") y un
+# long_name con el código y destino de cada sentido ("K635 Montevideo || H635
+# Arborizadora Alta"). El bus muestra K635 o H635, no HK635.
+_PAIR_CODE = re.compile(r"^([A-Z]{1,2}\d{1,4}[A-Z]?)\s+(.+)$")
+_SERVICE_SUFFIX = re.compile(r"\s+(Ciclov[ií]a|Festivo|Nocturna|Especial)\s*$", re.IGNORECASE)
+
+
+def split_paired_route(short_name: str, long_name: str) -> tuple[str, str, list[str]]:
+    """(código para mostrar, destino sin códigos, alias) de una ruta.
+
+    'HK635', 'K635 Montevideo || H635 Arborizadora Alta'
+        -> ('K635 · H635', 'Montevideo · Arborizadora Alta', ['K635', 'H635'])
+    Si el long_name no trae códigos, devuelve la ruta tal cual y sin alias.
+    """
+    short_name, long_name = (short_name or "").strip(), (long_name or "").strip()
+    if "||" not in long_name:
+        return short_name, long_name, []
+    rest, suffixes = long_name, []
+    while m := _SERVICE_SUFFIX.search(rest):
+        suffixes.insert(0, m.group(1))
+        rest = rest[:m.start()]
+    matches = [_PAIR_CODE.match(p.strip()) for p in rest.split("||")]
+    aliases = list(dict.fromkeys(
+        m.group(1) for m in matches if m and route_key(m.group(1)) != route_key(short_name)))
+    if not matches or not all(matches):
+        # Solo un lado trae código (ej. 'KR 7 CLL 107A || K86 Portal ElDorado'):
+        # el alias sirve para buscar, pero no sabemos qué dice el bus del otro lado.
+        return short_name, long_name, aliases
+    display = " · ".join(dict.fromkeys(m.group(1) for m in matches))
+    dest = " · ".join(m.group(2).strip() for m in matches)
+    if suffixes:
+        dest += f" ({' '.join(suffixes)})"
+    return display, dest, aliases
+
+
 def secs_to_hhmm(secs: int) -> str:
     """Segundos desde la medianoche del día de servicio -> 'HH:MM' (24h, mod 24)."""
     secs = int(secs) % 86400

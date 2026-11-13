@@ -4,7 +4,7 @@ import pytest
 
 from sitp_mcp import transit as transit_mod
 from sitp_mcp.realtime import RealtimeClient
-from sitp_mcp.text import normalize, route_key
+from sitp_mcp.text import normalize, route_key, split_paired_route
 from sitp_mcp.transit import BOGOTA, NotFound, Transit, parse_when
 
 TUESDAY = "2026-11-10"
@@ -28,8 +28,8 @@ def test_parse_when_12h_clock():
 def test_build_counts(transit):
     info = transit.info()
     assert info["estaciones"] == 3
-    assert info["paraderos"] == 11
-    assert info["rutas"] == 10
+    assert info["paraderos"] == 13
+    assert info["rutas"] == 13
 
 
 def test_search_groups_vagones_under_station(transit):
@@ -216,3 +216,49 @@ def test_plan_drops_much_slower_options(transit):
     # Z9 es directa pero tarda 3 h; 10-1 + Z2 tarda ~40 min. El rodeo no se ofrece.
     res = transit.plan_trip("Br. Alamos", "Hospital Kennedy", fecha=TUESDAY, hora="07:00")
     assert "Z9" not in {t["ruta"] for o in res["opciones"] for t in o["tramos"]}
+
+
+def test_split_paired_route():
+    assert split_paired_route("HK635", "K635 Montevideo || H635 Arborizadora Alta") == (
+        "K635 · H635", "Montevideo · Arborizadora Alta", ["K635", "H635"])
+    assert split_paired_route("AC153", "A153 Centro || C153 Suba La Gaitana Ciclovía") == (
+        "A153 · C153", "Centro · Suba La Gaitana (Ciclovía)", ["A153", "C153"])
+    assert split_paired_route("FZ63", "F63 Pradera || Z63 Tibanica Festivo")[1] == \
+        "Pradera · Tibanica (Festivo)"
+    # Sin códigos, o con un solo código: la ruta queda tal cual.
+    assert split_paired_route("8-1", "Kennedy Central || Banderas") == (
+        "8-1", "Kennedy Central || Banderas", [])
+    assert split_paired_route("M86", "KR 7 CLL 107A || K86 Portal ElDorado") == (
+        "M86", "KR 7 CLL 107A || K86 Portal ElDorado", ["K86"])
+    assert split_paired_route("B1", "Universo") == ("B1", "Universo", [])
+
+
+@pytest.mark.parametrize("ref", ["H635", "HK635", "h 635"])
+def test_paired_route_found_by_any_code(transit, ref):
+    (info,) = transit.route_info(ref)["sentidos_o_variantes"]
+    assert info["route_id"] == "R11"
+    assert info["ruta"] == "K635 · H635"
+    assert info["hacia"] == "Montevideo · Arborizadora Alta"
+    assert [p["id"] for p in info["recorrido"]] == ["M1", "M2"]
+
+
+def test_exact_code_ranks_before_alias(transit):
+    variants = transit.route_info("K635")["sentidos_o_variantes"]
+    assert [v["route_id"] for v in variants] == ["R13", "R11"]
+    assert variants[1]["ruta"] == "K635 · H635"
+
+
+def test_paired_route_with_service_suffix(transit):
+    (info,) = transit.route_info("C153")["sentidos_o_variantes"]
+    assert info["route_id"] == "R12"
+    assert (info["ruta"], info["hacia"]) == ("A153 · C153", "Centro · Suba La Gaitana (Ciclovía)")
+
+
+def test_paired_route_label_everywhere(transit):
+    stop = transit.routes_at_stop("Barrio Montevideo")
+    assert sorted(r["ruta"] for r in stop["rutas"]) == ["K635", "K635 · H635"]
+    assert sorted(transit.search_stops("Barrio Montevideo")[0]["rutas"]) == ["K635", "K635 · H635"]
+    deps = transit.next_departures("Barrio Montevideo", fecha=TUESDAY, hora="05:50")
+    assert deps["proximos"][0]["ruta"] == "K635 · H635"
+    with pytest.raises(NotFound):
+        transit.route_info("K636")

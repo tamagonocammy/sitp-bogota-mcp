@@ -22,7 +22,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .text import hms_to_secs, normalize, route_key
+from .text import hms_to_secs, normalize, route_key, split_paired_route
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ HUB_SEARCH_URL = (
     "collections/all/items?q=GTFS%20Est%C3%A1ticos&limit=100"
 )
 USER_AGENT = "sitp-bogota-mcp (+https://github.com/tamagonocammy/sitp-bogota-mcp)"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def data_dir() -> Path:
@@ -96,8 +96,11 @@ CREATE TABLE stops (
 );
 CREATE TABLE routes (
     route_id TEXT PRIMARY KEY, short_name TEXT, long_name TEXT,
-    agency_id TEXT, color TEXT, norm_short TEXT
+    agency_id TEXT, color TEXT, norm_short TEXT,
+    display_name TEXT, dest TEXT, aliases TEXT
 );
+-- Códigos alternos de una ruta (los de cada lado de una ruta en pareja).
+CREATE TABLE route_aliases (route_id TEXT, alias TEXT, norm_alias TEXT);
 CREATE TABLE trips (
     trip_idx INTEGER PRIMARY KEY, trip_id TEXT UNIQUE, route_id TEXT,
     service_id TEXT, headsign TEXT, pattern_id INTEGER
@@ -128,6 +131,7 @@ CREATE INDEX ps_pat ON pattern_stops(pattern_id, idx);
 CREATE INDEX stops_parent ON stops(parent);
 CREATE INDEX stops_code ON stops(code);
 CREATE INDEX routes_short ON routes(norm_short);
+CREATE INDEX route_aliases_norm ON route_aliases(norm_alias);
 CREATE INDEX trips_route ON trips(route_id);
 CREATE INDEX trips_pattern ON trips(pattern_id);
 """
@@ -160,18 +164,17 @@ def build_db(zip_path: Path, out_path: Path, source_url: str = "", feed_date: st
                     for r in _rows(zf, "stops.txt")
                 ),
             )
-            con.executemany(
-                "INSERT INTO routes VALUES (?,?,?,?,?,?)",
-                (
-                    (
-                        r["route_id"], r.get("route_short_name", "").strip(),
-                        " ".join(r.get("route_long_name", "").split()),
-                        r.get("agency_id"), r.get("route_color"),
-                        route_key(r.get("route_short_name", "")),
-                    )
-                    for r in _rows(zf, "routes.txt")
-                ),
-            )
+            route_rows, alias_rows = [], []
+            for r in _rows(zf, "routes.txt"):
+                short = r.get("route_short_name", "").strip()
+                long = " ".join(r.get("route_long_name", "").split())
+                display, dest, aliases = split_paired_route(short, long)
+                route_rows.append((r["route_id"], short, long, r.get("agency_id"),
+                                   r.get("route_color"), route_key(short),
+                                   display, dest, " ".join(aliases)))
+                alias_rows.extend((r["route_id"], a, route_key(a)) for a in aliases)
+            con.executemany("INSERT INTO routes VALUES (?,?,?,?,?,?,?,?,?)", route_rows)
+            con.executemany("INSERT INTO route_aliases VALUES (?,?,?)", alias_rows)
             trip_idx: dict[str, int] = {}
             trip_rows = []
             for i, r in enumerate(_rows(zf, "trips.txt")):

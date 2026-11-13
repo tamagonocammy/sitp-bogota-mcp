@@ -21,7 +21,7 @@ Cubre **todo el SITP**: troncales, alimentadores, rutas duales, zonales urbanas,
 | `buscar_paraderos` | Busca paraderos y estaciones por nombre, código (`064A08_TM`) o id. Entiende abreviaturas (*Cll*, *Kr*, *Av*…) y no le importan las tildes. |
 | `paraderos_cercanos` | Paraderos y estaciones cerca de una coordenada. |
 | `rutas_en_paradero` | Rutas que paran en un paradero o estación (todas sus plataformas o vagones). |
-| `info_ruta` | Recorrido, tipo, primer y último bus y frecuencia promedio de una ruta. |
+| `info_ruta` | Recorrido, tipo, primer y último bus y frecuencia promedio de una ruta. Acepta el código que dice el bus, también en las rutas zonales en pareja (`K635` o `H635`, que el GTFS publica como `HK635`). |
 | `proximos_buses` | Próximas salidas de un paradero. Usa el **GTFS Realtime** oficial cuando está disponible y, si no, el horario programado. |
 | `planear_viaje` | Rutas directas o con un transbordo entre dos lugares (nombres, códigos o `lat,lon`), con caminatas y tiempo estimado. |
 | `info_datos` | Versión del GTFS cargada y estado del tiempo real. |
@@ -60,7 +60,7 @@ Respuestas del servidor con el GTFS oficial del 13 de octubre de 2026 (recortada
   "proximos": [
     {"ruta": "F19", "hacia": "P. Américas", "tipo": "TransMilenio troncal", "hora": "07:30", "desde": "Banderas T1", "fuente": "horario programado"},
     {"ruta": "B26", "hacia": "Alcalá", "tipo": "TransMilenio troncal", "hora": "07:30", "desde": "Banderas T8", "fuente": "horario programado"},
-    {"ruta": "FZ63", "hacia": "F63 Pradera || Z63 Tibanica", "tipo": "Ruta dual", "hora": "07:30", "desde": "Banderas T7", "fuente": "horario programado"}
+    {"ruta": "F63 · Z63", "hacia": "Pradera · Tibanica", "tipo": "Ruta dual", "hora": "07:30", "desde": "Banderas T7", "fuente": "horario programado"}
   ]
 }
 ```
@@ -180,6 +180,10 @@ uv run pytest
 ```
 
 Las pruebas usan un GTFS miniatura inventado (`tests/conftest.py`), así que no necesitan internet. GitHub Actions las corre en Python 3.10 y 3.13 (Linux), y en 3.13 en Windows y macOS.
+
+## Agradecimientos
+
+- A [Paradero](https://github.com/croma-labs/paradero) de Croma (MIT), por la idea de sacar los códigos de las rutas zonales en pareja del `route_long_name` para que se puedan buscar por lo que dice el bus.
 
 ## Licencia
 

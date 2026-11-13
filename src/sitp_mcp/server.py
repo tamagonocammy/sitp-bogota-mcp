@@ -109,7 +109,8 @@ def rutas_en_paradero(paradero: str) -> dict:
 def info_ruta(ruta: str) -> dict:
     """Recorrido, horario (primer y último bus, frecuencia) y tipo de una ruta.
 
-    `ruta` es el código que aparece en el bus: "B72", "G12", "1-1", "H75", "C25"...
+    `ruta` es el código que aparece en el bus: "B72", "G12", "1-1", "H75", "K635"...
+    Las rutas zonales en pareja se encuentran por cualquiera de sus dos códigos.
     Devuelve un elemento por sentido o variante de la ruta.
     """
     return _call(transit().route_info, ruta)

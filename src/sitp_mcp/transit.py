@@ -105,10 +105,19 @@ class Transit:
             if s.parent:
                 self.children[s.parent].append(s.stop_id)
         self.routes = {
-            r[0]: {"route_id": r[0], "short": r[1], "long": r[2], "agency": r[3], "key": r[4]}
+            r[0]: {"route_id": r[0], "short": r[1], "long": r[2], "agency": r[3], "key": r[4],
+                   "display": r[5] or r[1], "dest": r[6] if r[6] is not None else r[2]}
             for r in self.con.execute(
-                "SELECT route_id, short_name, long_name, agency_id, norm_short FROM routes")
+                "SELECT route_id, short_name, long_name, agency_id, norm_short,"
+                " display_name, dest FROM routes")
         }
+        # Clave de búsqueda -> rutas: el código del feed y sus alias (K635 y H635 de HK635).
+        self.route_keys: dict[str, list[str]] = defaultdict(list)
+        for rid, r in self.routes.items():
+            self.route_keys[r["key"]].append(rid)
+        for rid, norm in self.con.execute("SELECT route_id, norm_alias FROM route_aliases"):
+            if rid not in self.route_keys[norm]:
+                self.route_keys[norm].append(rid)
         self.pattern_route: dict[int, str] = {}
         self.pattern_trips: dict[int, int] = {}
         for pid, rid, ntrips in self.con.execute(
@@ -170,8 +179,8 @@ class Transit:
     def route_label(self, route_id: str) -> dict:
         r = self.routes[route_id]
         return {
-            "ruta": r["short"],
-            "hacia": r["long"],
+            "ruta": r["display"],
+            "hacia": r["dest"],
             "tipo": AGENCY_LABEL.get(r["agency"], self.agencies.get(r["agency"], "")),
         }
 
@@ -194,7 +203,7 @@ class Transit:
     def _stop_summary(self, s: Stop, distance: float | None = None, max_routes: int = 12) -> dict:
         boarding = self._boarding_stops(s.stop_id)
         rids = self.routes_serving(boarding)
-        shorts = list(dict.fromkeys(self.routes[r]["short"] for r in rids))
+        shorts = list(dict.fromkeys(self.routes[r]["display"] for r in rids))
         out = {
             "id": s.stop_id,
             "nombre": s.name,
@@ -327,11 +336,13 @@ class Transit:
 
     def find_routes(self, ref: str) -> list[str]:
         key = route_key(ref)
-        rids = [rid for rid, r in self.routes.items() if r["key"] == key]
+        rids = list(self.route_keys.get(key, ()))
         if not rids:
             raise NotFound(f"No encontré la ruta «{ref}». Revisa el código (ej. B72, G12, 1-1, H75).")
-        return sorted(rids, key=lambda r: -sum(
-            self.pattern_trips[p] for p in self.pattern_route if self.pattern_route[p] == r))
+        # Primero las rutas cuyo código del feed es exactamente el pedido (la troncal
+        # K86 antes que la dual M86 · K86), luego por número de viajes.
+        return sorted(rids, key=lambda r: (self.routes[r]["key"] != key, -sum(
+            self.pattern_trips[p] for p in self.pattern_route if self.pattern_route[p] == r)))
 
     def _service_label(self, service_id: str) -> str:
         row = self.con.execute(

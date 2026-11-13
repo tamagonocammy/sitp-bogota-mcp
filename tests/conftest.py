@@ -11,6 +11,9 @@ Mapa (todo cerca de Kennedy, coordenadas aproximadas):
   Ruta Q5: B ──▶ C (sirve para un transbordo absurdo con 10-1, que ya va directo)
   Ruta Z2 tiene dos route_id (R3 y R8), como pasa en el GTFS real
   Ruta Z9: A ──▶ E directo pero en 3 horas (un rodeo que no vale la pena)
+  Ruta en pareja HK635 (como publica el GTFS real): M1 ──▶ M2; el bus dice K635 o H635
+  Ruta K635 aparte (R13) con el mismo código que un lado de HK635: va primero al buscar K635
+  Ruta en pareja AC153 de Ciclovía (domingos): M2 ──▶ M1
   "Hospital Sur" no tiene rutas y está lejos (prueba el orden de búsqueda)
 """
 
@@ -43,6 +46,8 @@ E,005A01_TM,Hospital Kennedy,4.6400,-74.1700,0,
 K1,,Cable Estación 1,4.5000,-74.1300,0,
 K2,,Cable Estación 2,4.5100,-74.1400,0,
 H,900A01_TM,Hospital Sur,4.7000,-74.0500,0,
+M1,901A01_TM,Barrio Montevideo,4.8000,-74.0000,0,
+M2,902A01_TM,Arborizadora Alta,4.8100,-74.0100,0,
 """,
     "routes.txt": """route_id,agency_id,route_short_name,route_long_name,route_type,route_color
 R1,1,B1,Universo,3,ff0000
@@ -55,6 +60,9 @@ R7,2,L9,Circular Alamos,3,00ff00
 R8,3,Z2,Hospital Kennedy,3,0000ff
 R9,3,Q5,Plaza Central,3,0000ff
 R10,3,Z9,Hospital Kennedy por el Rodeo,3,0000ff
+R11,3,HK635,K635 Montevideo || H635 Arborizadora Alta,3,0000ff
+R13,3,K635,Montevideo Express,3,0000ff
+R12,3,AC153,A153 Centro || C153 Suba La Gaitana Ciclovía,3,0000ff
 """,
     "trips.txt": """route_id,service_id,trip_id,trip_headsign
 R1,1,b1_0700,
@@ -71,6 +79,9 @@ R7,1,l9_b,
 R8,1,z2b_0740,
 R9,1,q5_0712,
 R10,1,z9_0702,
+R11,1,hk635_0600,
+R13,1,k635x,
+R12,4,ac153_dom,
 """,
     "stop_times.txt": """trip_id,arrival_time,departure_time,stop_id,stop_sequence
 b1_0700,07:00:00,07:00:00,S1,1
@@ -108,6 +119,12 @@ q5_0712,07:12:00,07:12:00,B,1
 q5_0712,07:16:00,07:16:00,C,2
 z9_0702,07:02:00,07:02:00,A,1
 z9_0702,10:02:00,10:02:00,E,2
+hk635_0600,06:00:00,06:00:00,M1,1
+hk635_0600,06:20:00,06:20:00,M2,2
+k635x,06:30:00,06:30:00,M1,1
+k635x,06:40:00,06:40:00,M2,2
+ac153_dom,08:00:00,08:00:00,M2,1
+ac153_dom,08:25:00,08:25:00,M1,2
 """,
     "frequencies.txt": """trip_id,start_time,end_time,headway_secs
 cable,05:00:00,08:00:00,600
