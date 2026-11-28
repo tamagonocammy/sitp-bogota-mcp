@@ -23,12 +23,12 @@ Cubre **todo el SITP**: troncales, alimentadores, rutas duales, zonales urbanas,
 | `rutas_en_paradero` | Rutas que paran en un paradero o estación (todas sus plataformas o vagones). |
 | `info_ruta` | Recorrido, tipo, primer y último bus y frecuencia promedio de una ruta. Acepta el código que dice el bus, también en las rutas zonales en pareja (`K635` o `H635`, que el GTFS publica como `HK635`). |
 | `proximos_buses` | Próximas salidas de un paradero. Usa el **GTFS Realtime** oficial cuando está disponible y, si no, el horario programado. |
-| `planear_viaje` | Rutas directas o con un transbordo entre dos lugares (nombres, códigos o `lat,lon`), con caminatas y tiempo estimado. |
+| `planear_viaje` | Rutas directas o con un transbordo entre dos lugares (nombres, códigos o `lat,lon`), con salida por tramo, espera, caminatas y llegada estimada según el horario. |
 | `info_datos` | Versión del GTFS cargada y estado del tiempo real. |
 
 ## Ejemplos reales
 
-Respuestas del servidor con el GTFS oficial del 13 de octubre de 2026 (recortadas).
+Respuestas recortadas con el GTFS oficial: el viaje usa la edición del 27 de octubre de 2026; las otras consultas, la del 13 de octubre.
 
 **"¿Cómo llego de Banderas a la Universidad Nacional mañana a las 7?"** → `planear_viaje`
 
@@ -39,14 +39,16 @@ Respuestas del servidor con el GTFS oficial del 13 de octubre de 2026 (recortada
   "consulta": "2026-11-10 07:00",
   "opciones": [{
     "transbordos": 0,
-    "tiempo_total_estimado_min": 24,
+    "tiempo_total_estimado_min": 35,
+        "llegada_estimada": "2026-11-10 07:35",
     "tramos": [{
       "ruta": "E32", "hacia": "NQS Calle 75", "tipo": "TransMilenio troncal",
       "subir_en": "Banderas T2 (F016)", "bajar_en": "U. Nacional C - 4 ó 6",
-      "paradas": 6, "min_en_bus": 24, "proxima_salida_programada": "07:03"
+      "paradas": 6, "min_en_bus": 33, "espera_estimada_min": 2,
+            "proxima_salida_programada": "07:02"
     }]
   }],
-  "nota": "Tiempos estimados con el horario programado; no incluyen trancones ni la espera exacta en el paradero."
+  "nota": "Incluye caminatas y esperas según el horario programado, no demoras en vivo."
 }
 ```
 
@@ -167,9 +169,9 @@ En Claude Desktop, las variables se agregan con `"env": {"SITP_MCP_DATA": "..."}
 
 ## Limitaciones
 
-- Los tiempos de viaje salen del **horario programado**: no incluyen trancones ni la espera exacta en el paradero.
-- La planeación busca viajes **directos o con un transbordo**. De noche, cuando hay pocas rutas, puede no encontrar nada aunque exista un viaje con dos transbordos. No reemplaza a TransMiApp para trayectos muy complejos.
-- Las opciones mucho más lentas que la mejor (más de 1.5× y más de 15 min extra) no se muestran, igual que los transbordos que usan una ruta que ya va directo.
+- El tiempo total incluye caminar y esperar según el **horario programado**, no los trancones ni las demoras en vivo. El segundo bus debe salir después de llegar a su paradero (o justo al llegar). Para servicios por frecuencia, el paso y la conexión son aproximados.
+- La planeación busca viajes **directos o con un transbordo**: la primera subida debe caer dentro de la primera hora de la consulta y la segunda dentro de las primeras tres horas. De noche, cuando hay pocas rutas, puede no encontrar nada aunque exista un viaje con dos transbordos. No reemplaza a TransMiApp para trayectos muy complejos.
+- Las opciones mucho más lentas que la mejor (más de 1.5× y más de 15 min extra) no se muestran, igual que los transbordos que no permiten llegar antes que una opción directa.
 - Algunos nombres de paraderos vienen tal cual en el GTFS oficial (por ejemplo `FF425_8-6`).
 
 ## Desarrollo

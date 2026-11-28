@@ -28,7 +28,7 @@ def test_parse_when_12h_clock():
 def test_build_counts(transit):
     info = transit.info()
     assert info["estaciones"] == 3
-    assert info["paraderos"] == 13
+    assert info["paraderos"] == 14
     assert info["rutas"] == 13
 
 
@@ -116,10 +116,50 @@ def test_plan_with_transfer_and_walk(transit):
     assert best["caminar_en_transbordo_min"] >= 1
 
 
+@pytest.mark.parametrize(("fecha", "hora", "salidas", "llegada", "total"), [
+    (TUESDAY, "06:59", ["07:00", "07:20"], "07:35", 36),
+    (TUESDAY, "07:09", ["07:10", "07:30"], "07:45", 36),
+    ("2026-11-11", "07:09", [], None, None),
+])
+def test_transfer_after_walking(transit, fecha, hora, salidas, llegada, total):
+    opciones = transit.plan_trip("Sol", "Hospital Kennedy", fecha=fecha, hora=hora)["opciones"]
+    if not salidas:
+        assert opciones == []
+        return
+    opcion, = opciones
+    assert opcion["caminar_en_transbordo_min"] == 4
+    assert [leg["proxima_salida_programada"] for leg in opcion["tramos"]] == salidas
+    assert opcion["llegada_estimada"] == f"{fecha} {llegada}"
+    assert opcion["tiempo_total_estimado_min"] == total
+    if hora == "07:09":
+        assert opcion["tramos"][0]["llegada_estimada"] == f"{fecha} 07:18"
+        assert opcion["tramos"][1]["espera_estimada_min"] == 8
+
+
+def test_walk_before_first_boarding(transit):
+    opcion = transit.plan_trip("4.6308,-74.1500", "Universo", fecha=TUESDAY,
+                               hora="06:59")["opciones"][0]
+    assert opcion["tramos"][0]["proxima_salida_programada"] == "07:10"
+
+
 def test_plan_from_coordinates(transit):
     res = transit.plan_trip("4.6301,-74.1501", "Trébol", fecha=TUESDAY, hora="06:50")
     assert res["opciones"][0]["tramos"][0]["ruta"] == "B1"
     assert res["opciones"][0]["caminar_al_inicio_min"] >= 1
+
+
+def test_plan_service_day_after_midnight(transit):
+    plan = transit.plan_trip("Sol", "Universo", fecha=TUESDAY, hora="00:10")["opciones"][0]
+    assert plan["tramos"][0]["proxima_salida_programada"] == "00:20"
+    assert plan["llegada_estimada"] == f"{TUESDAY} 00:35"
+    assert plan["tiempo_total_estimado_min"] == 25
+
+
+def test_plan_frequency_not_exact(transit):
+    plan = transit.plan_trip("K1", "K2", fecha=TUESDAY, hora="07:01")["opciones"][0]
+    assert plan["tramos"][0]["proxima_salida_programada"] == "por frecuencia"
+    assert plan["tramos"][0]["frecuencia_seg"] == 600
+    assert "aproximadas" in plan["nota"]
 
 
 def test_plan_no_route(transit):

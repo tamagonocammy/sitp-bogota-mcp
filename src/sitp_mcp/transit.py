@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import heapq
 import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime, time as dtime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as dtime
+from functools import cache, lru_cache
+from math import ceil
 from pathlib import Path
 
 from .gtfs_db import readonly_uri
@@ -17,7 +19,8 @@ from .text import haversine_m, normalize, route_key, secs_to_hhmm, walk_minutes
 BOGOTA = timezone(timedelta(hours=-5), "America/Bogota")  # Colombia no tiene horario de verano
 
 WALK_SPEED = 1.25            # m/s (~4.5 km/h)
-TRANSFER_PENALTY = 6 * 60    # espera + fricción estimada por transbordo
+FIRST_BOARD_WINDOW = timedelta(hours=1)
+TRANSFER_BOARD_WINDOW = timedelta(hours=3)  # desde la hora consultada
 MAX_TRANSFER_WALK = 300      # metros entre paraderos para hacer transbordo
 ORIGIN_RADIUS = 600          # metros alrededor de una coordenada de origen/destino
 SLOW_FACTOR = 1.5            # no ofrecer opciones que tarden más de 1.5× la mejor...
@@ -60,6 +63,19 @@ class Place:
     kind: str
     alternatives: list[str] = field(default_factory=list)
     note: str | None = None
+
+
+@dataclass(frozen=True)
+class Leg:
+    route: str
+    board: str
+    alight: str
+    stops: int
+    departure: datetime
+    arrival: datetime
+    ready: datetime
+    walk_m: float
+    frequency: int | None
 
 
 def bogota_now() -> datetime:
@@ -130,10 +146,7 @@ class Transit:
                 "SELECT pattern_id, idx, stop_id, offset FROM pattern_stops ORDER BY pattern_id, idx"):
             self.pattern_stops[pid].append((sid, off))
             self.stop_patterns[sid].append((pid, idx))
-        self.pattern_service: dict[int, list[tuple[str, int, int]]] = defaultdict(list)
-        for pid, sid, first, last in self.con.execute(
-                "SELECT pattern_id, service_id, first_dep, last_dep FROM pattern_service"):
-            self.pattern_service[pid].append((sid, first, last))
+
         # Viajes que salen de cada paradero (sin contar donde terminan): sirve para
         # preferir, ante nombres ambiguos, el paradero con más servicio.
         self.stop_weight: dict[str, int] = defaultdict(int)
@@ -422,7 +435,7 @@ class Transit:
         """Salidas programadas (sin terminales) entre start y end."""
         out = []
         qmarks = ",".join("?" * len(stop_ids))
-        for day_shift in (0, -1):
+        for day_shift in range(-1, (end.date() - start.date()).days + 1):
             sday = start.date() + timedelta(days=day_shift)
             services = self.active_services(sday)
             if not services:
@@ -434,41 +447,42 @@ class Transit:
                 continue
             smarks = ",".join("?" * len(services))
             rows = self.con.execute(
-                f"SELECT st.trip_idx, st.stop_id, st.dep, t.trip_id, t.route_id, "
+                f"SELECT st.trip_idx, st.stop_id, st.dep, t.trip_id, t.route_id, st.seq, "
                 f"st.seq = (SELECT MAX(x.seq) FROM stop_times x WHERE x.trip_idx = st.trip_idx) "
                 f"FROM stop_times st JOIN trips t ON t.trip_idx = st.trip_idx "
                 f"WHERE st.stop_id IN ({qmarks}) AND st.dep BETWEEN ? AND ? "
                 f"AND t.service_id IN ({smarks})",
                 (*stop_ids, lo, hi, *services))
-            for trip_idx, sid, dep, trip_id, rid, is_last in rows:
+            for trip_idx, sid, dep, trip_id, rid, seq, is_last in rows:
                 if trip_idx in self.freq_trips:
                     continue
                 if route_ids and rid not in route_ids:
                     continue
                 if is_last:
                     continue  # el bus termina aquí (también en rutas circulares)
-                out.append({"trip_id": trip_id, "stop_id": sid, "route_id": rid,
-                            "when": base + timedelta(seconds=dep)})
+                out.append({"trip_id": trip_id, "trip_idx": trip_idx, "seq": seq,
+                            "stop_id": sid, "route_id": rid, "when": base + timedelta(seconds=dep)})
             # Rutas por frecuencia (TransMiCable): generamos las salidas.
             for trip_idx, f_start, f_end, headway, trip_id, rid, service in self.con.execute(
                     "SELECT f.trip_idx, f.start, f.end, f.headway, t.trip_id, t.route_id, t.service_id "
                     "FROM frequencies f JOIN trips t ON t.trip_idx = f.trip_idx"):
-                if service not in services or (route_ids and rid not in route_ids):
+                if headway <= 0 or service not in services or (route_ids and rid not in route_ids):
                     continue
                 trip_rows = self.con.execute(
-                    "SELECT stop_id, dep FROM stop_times WHERE trip_idx=? ORDER BY seq",
+                    "SELECT stop_id, dep, seq FROM stop_times WHERE trip_idx=? ORDER BY seq",
                     (trip_idx,)).fetchall()
                 if not trip_rows:
                     continue
                 t0 = trip_rows[0][1]
-                for sid, dep in trip_rows[:-1]:
+                for sid, dep, seq in trip_rows[:-1]:
                     if sid not in stop_ids:
                         continue
                     off = dep - t0
                     k = max(0, -(-(lo - off - f_start) // headway))
                     t = f_start + k * headway
-                    while t < f_end and t + off <= hi and len(out) < 2000:
-                        out.append({"trip_id": trip_id, "stop_id": sid, "route_id": rid,
+                    while t < f_end and t + off <= hi:
+                        out.append({"trip_id": trip_id, "trip_idx": trip_idx, "seq": seq,
+                                    "stop_id": sid, "route_id": rid,
                                     "when": base + timedelta(seconds=t + off),
                                     "frecuencia_seg": headway})
                         t += headway
@@ -541,186 +555,145 @@ class Transit:
         return out
 
     # ------------------------------------------------------------------ planeación
-    def _active_patterns(self, when: datetime) -> set[int]:
-        """Recorridos que operan ese día y alrededor de esa hora."""
-        days = []
-        for shift in (0, -1):
-            d = when.date() + timedelta(days=shift)
-            base = datetime.combine(d, dtime(0, tzinfo=BOGOTA))
-            days.append((self.active_services(d), int((when - base).total_seconds())))
-        active = set()
-        for pid, spans in self.pattern_service.items():
-            trip_len = self.pattern_stops[pid][-1][1]
-            for services, t in days:
-                if any(s in services and first - 3600 <= t <= last + trip_len
-                       for s, first, last in spans):
-                    active.add(pid)
-                    break
-        return active
-
     def plan_trip(self, origen: str, destino: str, fecha: str | None = None,
                   hora: str | None = None, max_opciones: int = 5) -> dict:
-        o = self.resolve_place(origen)
-        d = self.resolve_place(destino)
+        o, d = self.resolve_place(origen), self.resolve_place(destino)
         when = parse_when(fecha, hora)
-        if set(o.stops) & set(d.stops):
-            return {"origen": o.label, "destino": d.label,
-                    "nota": "El origen y el destino son el mismo paradero o están pegados."}
-
-        # 1) Desde el origen: mejor costo para llegar a cada paradero en un solo bus.
-        # reach[stop] = (costo_seg, pid, idx_subida, idx_bajada, walk_origen)
-        active = self._active_patterns(when)
-        reach: dict[str, tuple] = {}
-        boarding: dict[int, tuple[int, float]] = {}
-        for sid, walk in o.stops.items():
-            for pid, idx in self.stop_patterns.get(sid, ()):
-                if pid not in active:
-                    continue
-                cost0 = walk / WALK_SPEED - self.pattern_stops[pid][idx][1]
-                if pid not in boarding or cost0 < boarding[pid][1]:
-                    boarding[pid] = (idx, cost0)
-        for pid, (bidx, cost0) in boarding.items():
-            pst = self.pattern_stops[pid]
-            for j in range(bidx + 1, len(pst)):
-                sid, off = pst[j]
-                cost = cost0 + off
-                cur = reach.get(sid)
-                if cur is None or cost < cur[0]:
-                    walk0 = (cost0 + pst[bidx][1]) * WALK_SPEED
-                    reach[sid] = (cost, pid, bidx, j, walk0)
-
-        options: list[tuple[float, dict]] = []
-        short = lambda pid: self.routes[self.pattern_route[pid]]["short"]  # noqa: E731
-
-        # 2) Directo: paradero del destino alcanzable en un solo bus.
-        direct_routes: set[str] = set()
-        for sid, walk_end in d.stops.items():
-            r = reach.get(sid)
-            if r:
-                direct_routes.add(short(r[1]))
-                options.append((r[0] + walk_end / WALK_SPEED,
-                                {"legs": [(r[1], r[2], r[3])], "walk0": r[4], "walk_end": walk_end}))
-
-        # 3) Con un transbordo.
-        alight: dict[int, tuple[int, float]] = {}
-        for sid, walk in d.stops.items():
-            for pid, idx in self.stop_patterns.get(sid, ()):
-                if pid not in active:
-                    continue
-                tail = walk / WALK_SPEED + self.pattern_stops[pid][idx][1]
-                if pid not in alight or tail < alight[pid][1]:
-                    alight[pid] = (idx, tail)
-        # Toda ruta que lleva del origen al destino sin transbordo cuenta como directa,
-        # aunque otra sea un poco más rápida: un transbordo que la usa no tiene sentido.
-        for pid, (bidx, _) in boarding.items():
-            if pid in alight and alight[pid][0] > bidx:
-                direct_routes.add(short(pid))
-        best_transfer: dict[tuple[str, str], tuple[float, dict]] = {}
-        for pid_b, (aidx, tail) in alight.items():
-            pst_b = self.pattern_stops[pid_b]
-            route_b = short(pid_b)
-            if route_b in direct_routes:
-                continue
-            for i in range(aidx):
-                t_sid, t_off = pst_b[i]
-                ride_b = tail - t_off
-                t_stop = self.stops[t_sid]
-                for walk_t, s_sid in self._near(t_stop.lat, t_stop.lon, MAX_TRANSFER_WALK):
-                    r = reach.get(s_sid)
-                    if not r or short(r[1]) == route_b or short(r[1]) in direct_routes:
-                        continue
-                    total = r[0] + walk_t / WALK_SPEED + TRANSFER_PENALTY + ride_b
-                    key = (short(r[1]), route_b)
-                    cur = best_transfer.get(key)
-                    if cur is None or total < cur[0]:
-                        best_transfer[key] = (total, {
-                            "legs": [(r[1], r[2], r[3]), (pid_b, i, aidx)],
-                            "walk0": r[4], "walk_transfer": walk_t,
-                            "walk_end": d.stops[pst_b[aidx][0]],
-                        })
-        options.extend(best_transfer.values())
-
-        notes = {k: v for k, v in (("origen", o.note), ("destino", d.note)) if v}
-        aviso = {"aviso": " ".join(notes.values())} if notes else {}
-        if not options:
-            return aviso | {
-                "origen": o.label, "destino": d.label,
-                "consulta": when.strftime("%Y-%m-%d %H:%M"), "opciones": [],
-                "nota": "No encontré rutas directas ni con un transbordo que operen a esa hora "
-                        "(de noche puede hacer falta más de un transbordo). Prueba con otra "
-                        "hora, otro paradero cercano o coordenadas."}
-
-        # Ordena: directas primero si no son mucho más lentas; sin rutas repetidas.
-        def rank(opt):
-            cost, plan = opt
-            return cost + (0 if len(plan["legs"]) == 1 else 4 * 60)
-
-        ranked = sorted(options, key=rank)
-        # Descarta rodeos: opciones mucho más lentas que la mejor.
-        best = rank(ranked[0])
-        limit = max(best * SLOW_FACTOR, best + SLOW_MARGIN)
-        chosen, seen = [], set()
-        for cost, plan in (o for o in ranked if rank(o) <= limit):
-            key = tuple(short(leg[0]) for leg in plan["legs"])
-            if key in seen:
-                continue
-            seen.add(key)
-            chosen.append(self._describe_plan(cost, plan, when))
-            if len(chosen) >= max_opciones:
-                break
-        out = aviso | {"origen": o.label, "destino": d.label,
-               "consulta": when.strftime("%Y-%m-%d %H:%M"), "opciones": chosen,
-               "nota": "Tiempos estimados con el horario programado; no incluyen trancones "
-                       "ni la espera exacta en el paradero."}
+        out = {"origen": o.label, "destino": d.label, "consulta": when.strftime("%Y-%m-%d %H:%M"),
+               "opciones": []}
+        if o.note or d.note:
+            out["aviso"] = " ".join(n for n in (o.note, d.note) if n)
         if o.alternatives or d.alternatives:
             out["otras_coincidencias"] = {"origen": o.alternatives, "destino": d.alternatives}
+        if o.stops.keys() & d.stops.keys():
+            out["nota"] = "El origen y el destino son el mismo paradero o están pegados."
+            return out
+
+        @lru_cache(maxsize=2048)
+        def times(trip_idx):
+            rows = self.con.execute("SELECT seq, stop_id, dep, arr FROM stop_times "
+                                    "WHERE trip_idx=? ORDER BY seq", (trip_idx,)).fetchall()
+            return rows, {row[0]: i for i, row in enumerate(rows)}
+
+        def legs(dep, ready, meters, destinations=None):
+            rows, positions = times(dep["trip_idx"])
+            i = positions[dep["seq"]]
+            for j in range(i + 1, len(rows)):
+                _, sid, _, arrival = rows[j]
+                if sid == dep["stop_id"] or (destinations is not None and sid not in destinations):
+                    continue
+                duration = arrival - rows[i][2]
+                if duration >= 0:
+                    yield Leg(dep["route_id"], dep["stop_id"], sid, j - i, dep["when"],
+                              dep["when"] + timedelta(seconds=duration), ready, meters,
+                              dep.get("frecuencia_seg"))
+
+        def walk(meters):
+            return timedelta(seconds=ceil(meters / WALK_SPEED))
+
+        def code(leg):
+            return self.routes[leg.route]["short"]
+
+        best = {}
+
+        def offer(path):
+            last = path[-1]
+            finish = last.arrival + walk(d.stops[last.alight])
+            key = tuple(code(leg) for leg in path)
+            score = (finish, sum(leg.walk_m for leg in path) + d.stops[last.alight])
+            if key not in best or score < best[key][0]:
+                best[key] = (score, path)
+
+        # Llegar antes por la misma ruta permite tomar cualquiera de las conexiones posteriores.
+        reached = {}
+        for dep in self._scheduled(list(o.stops), when, when + FIRST_BOARD_WINDOW):
+            meters = o.stops[dep["stop_id"]]
+            ready = when + walk(meters)
+            if dep["when"] < ready:
+                continue
+            for leg in legs(dep, ready, meters):
+                if leg.alight in d.stops:
+                    offer((leg,))
+                key = (leg.alight, code(leg))
+                if key not in reached or leg.arrival < reached[key].arrival:
+                    reached[key] = leg
+
+        # Solo interesan subidas de la segunda ronda con el destino más adelante.
+        toward = defaultdict(set)
+        for sid in d.stops:
+            for pid, end in self.stop_patterns.get(sid, ()):
+                for board, _ in self.pattern_stops[pid][:end]:
+                    toward[board].add(self.pattern_route[pid])
+
+        @cache
+        def neighbors(sid):
+            s = self.stops[sid]
+            return [(m, b) for m, b in self._near(s.lat, s.lon, MAX_TRANSFER_WALK) if b in toward]
+
+        transfers = defaultdict(dict)
+        deadline = when + TRANSFER_BOARD_WINDOW
+        for (sid, first_code), leg in reached.items():
+            for meters, board in neighbors(sid):
+                ready = leg.arrival + walk(meters)
+                if ready > deadline:
+                    continue
+                previous = transfers[board].get(first_code)
+                if previous is None or (ready, meters) < previous[:2]:
+                    transfers[board][first_code] = (ready, meters, leg)
+
+        for board, firsts in transfers.items():
+            earliest = min(ready for ready, _, _ in firsts.values())
+            for dep in self._scheduled([board], earliest, deadline, toward[board]):
+                for first_code, (ready, meters, first) in firsts.items():
+                    if dep["when"] < ready or self.routes[dep["route_id"]]["short"] == first_code:
+                        continue
+                    for second in legs(dep, ready, meters, d.stops):
+                        offer((first, second))
+
+        if not best:
+            out["nota"] = ("No encontré un viaje directo ni con un transbordo alcanzable. "
+                           "Busqué la primera salida en una hora y la conexión dentro de tres horas.")
+            return out
+
+        direct = [score[0] for score, path in best.values() if len(path) == 1]
+        ranked = []
+        for (finish, meters), path in best.values():
+            if len(path) == 2 and direct and min(direct) <= finish:
+                continue
+            duration = (finish - when).total_seconds()
+            rank = duration + (240 if len(path) == 2 else 0)
+            ranked.append((rank, finish, meters, path))
+        ranked.sort(key=lambda entry: entry[:3])
+        cutoff = max(ranked[0][0] * SLOW_FACTOR, ranked[0][0] + SLOW_MARGIN)
+        for rank, finish, _, path in ranked[:max_opciones]:
+            if rank > cutoff:
+                break
+            option = {"transbordos": len(path) - 1, "tramos": [self._leg_info(leg) for leg in path],
+                      "tiempo_total_estimado_min": round((finish - when).total_seconds() / 60),
+                      "llegada_estimada": finish.strftime("%Y-%m-%d %H:%M"),
+                      "caminar_al_inicio_min": walk_minutes(path[0].walk_m),
+                      "caminar_al_final_min": walk_minutes(d.stops[path[-1].alight])}
+            if len(path) == 2:
+                option["caminar_en_transbordo_min"] = walk_minutes(path[1].walk_m)
+            if any(leg.frequency for leg in path):
+                option["nota"] = "Servicio por frecuencia: la espera y la conexión son aproximadas."
+            out["opciones"].append(option)
+        out["nota"] = "Incluye caminatas y esperas según el horario programado, no demoras en vivo."
         return out
 
-    def _describe_plan(self, cost: float, plan: dict, when: datetime) -> dict:
-        legs = []
-        for n, (pid, i, j) in enumerate(plan["legs"]):
-            pst = self.pattern_stops[pid]
-            board, alight = self.stops[pst[i][0]], self.stops[pst[j][0]]
-            leg = self.route_label(self.pattern_route[pid]) | {
-                "subir_en": board.name + (f" ({board.code})" if board.code and board.code != board.name else ""),
-                "bajar_en": alight.name,
-                "paradas": j - i,
-                "min_en_bus": max(1, round((pst[j][1] - pst[i][1]) / 60)),
-            }
-            if n == 0:
-                nxt = self._next_scheduled_on_pattern(pid, board.stop_id, when)
-                if nxt:
-                    leg["proxima_salida_programada"] = nxt
-            legs.append(leg)
-        out = {
-            "transbordos": len(legs) - 1,
-            "tiempo_total_estimado_min": round(cost / 60),
-            "caminar_al_inicio_min": walk_minutes(plan["walk0"]),
-            "tramos": legs,
+    def _leg_info(self, leg: Leg) -> dict:
+        board = self.stops[leg.board]
+        label = self.route_label(leg.route) | {
+            "subir_en": board.name + (f" ({board.code})" if board.code and board.code != board.name else ""),
+            "bajar_en": self.stops[leg.alight].name, "paradas": leg.stops,
+            "min_en_bus": round((leg.arrival - leg.departure).total_seconds() / 60),
+            "espera_estimada_min": round((leg.departure - leg.ready).total_seconds() / 60),
+            "proxima_salida_programada": "por frecuencia" if leg.frequency else leg.departure.strftime("%H:%M"),
+            "llegada_estimada": leg.arrival.strftime("%Y-%m-%d %H:%M"),
         }
-        if "walk_transfer" in plan:
-            out["caminar_en_transbordo_min"] = walk_minutes(plan["walk_transfer"])
-        out["caminar_al_final_min"] = walk_minutes(plan["walk_end"])
-        return out
-
-    def _next_scheduled_on_pattern(self, pid: int, stop_id: str, when: datetime) -> str | None:
-        services = self.active_services(when.date())
-        if not services:
-            return None
-        base = datetime.combine(when.date(), dtime(0, tzinfo=BOGOTA))
-        lo = int((when - base).total_seconds())
-        smarks = ",".join("?" * len(services))
-        row = self.con.execute(
-            f"SELECT MIN(st.dep) FROM stop_times st JOIN trips t ON t.trip_idx = st.trip_idx "
-            f"WHERE st.stop_id = ? AND st.dep BETWEEN ? AND ? AND t.route_id = ? "
-            f"AND t.service_id IN ({smarks})",
-            (stop_id, lo, lo + 3 * 3600, self.pattern_route[pid], *services)).fetchone()
-        if row and row[0] is not None:
-            return secs_to_hhmm(row[0])
-        if self.con.execute("SELECT 1 FROM frequencies f JOIN trips t ON t.trip_idx=f.trip_idx "
-                            "WHERE t.pattern_id=? LIMIT 1", (pid,)).fetchone():
-            return "por frecuencia"
-        return None
+        if leg.frequency:
+            label["frecuencia_seg"] = leg.frequency
+        return label
 
     def info(self) -> dict:
         return {

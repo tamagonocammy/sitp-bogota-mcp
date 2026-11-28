@@ -148,8 +148,9 @@ def planear_viaje(
 
     `origen` y `destino` pueden ser nombres de paradero/estación, códigos, ids o
     coordenadas "lat,lon" (se buscan paraderos a menos de 600 m). Los tiempos son
-    estimados con el horario programado e incluyen caminatas y una espera típica
-    por transbordo.
+    estimados con el horario programado. Se comprueba la salida de cada bus después
+    de la caminata; la llegada estimada incluye caminatas y esperas. En servicios
+    por frecuencia, la espera y las conexiones son aproximadas.
     """
     return _call(transit().plan_trip, origen, destino, fecha=fecha, hora=hora,
                  max_opciones=max(1, min(max_opciones, 10)))

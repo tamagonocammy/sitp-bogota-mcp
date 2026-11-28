@@ -31,7 +31,7 @@ HUB_SEARCH_URL = (
     "collections/all/items?q=GTFS%20Est%C3%A1ticos&limit=100"
 )
 USER_AGENT = "sitp-bogota-mcp (+https://github.com/tamagonocammy/sitp-bogota-mcp)"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def data_dir() -> Path:
@@ -105,7 +105,7 @@ CREATE TABLE trips (
     trip_idx INTEGER PRIMARY KEY, trip_id TEXT UNIQUE, route_id TEXT,
     service_id TEXT, headsign TEXT, pattern_id INTEGER
 );
-CREATE TABLE stop_times (trip_idx INTEGER, seq INTEGER, stop_id TEXT, dep INTEGER);
+CREATE TABLE stop_times (trip_idx INTEGER, seq INTEGER, stop_id TEXT, dep INTEGER, arr INTEGER);
 CREATE TABLE frequencies (trip_idx INTEGER, start INTEGER, end INTEGER, headway INTEGER);
 CREATE TABLE calendar (
     service_id TEXT, mon INT, tue INT, wed INT, thu INT, fri INT, sat INT, sun INT,
@@ -191,9 +191,10 @@ def build_db(zip_path: Path, out_path: Path, source_url: str = "", feed_date: st
                     t = r.get("departure_time") or r.get("arrival_time")
                     if not t:
                         continue
-                    yield idx, int(r["stop_sequence"]), r["stop_id"], hms_to_secs(t)
+                    yield (idx, int(r["stop_sequence"]), r["stop_id"], hms_to_secs(t),
+                                               hms_to_secs(r.get("arrival_time") or t))
 
-            con.executemany("INSERT INTO stop_times VALUES (?,?,?,?)", st_iter())
+            con.executemany("INSERT INTO stop_times VALUES (?,?,?,?,?)", st_iter())
             con.executemany(
                 "INSERT INTO frequencies VALUES (?,?,?,?)",
                 (
