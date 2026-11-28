@@ -656,9 +656,13 @@ class Transit:
             return out
 
         direct = [score[0] for score, path in best.values() if len(path) == 1]
+        # Un transbordo que usa una ruta que ya va directa no tiene sentido, aunque
+        # alcance un bus anterior de esa misma ruta y llegue unos minutos antes.
+        direct_codes = {key[0] for key in best if len(key) == 1}
         ranked = []
         for (finish, meters), path in best.values():
-            if len(path) == 2 and direct and min(direct) <= finish:
+            if len(path) == 2 and ((direct and min(direct) <= finish)
+                                   or any(code(leg) in direct_codes for leg in path)):
                 continue
             duration = (finish - when).total_seconds()
             rank = duration + (240 if len(path) == 2 else 0)

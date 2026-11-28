@@ -14,6 +14,7 @@ Mapa (todo cerca de Kennedy, coordenadas aproximadas):
   Ruta en pareja HK635 (como publica el GTFS real): M1 ──▶ M2; el bus dice K635 o H635
   Ruta K635 aparte (R13) con el mismo código que un lado de HK635: va primero al buscar K635
   Ruta en pareja AC153 de Ciclovía (domingos): M2 ──▶ M1
+  Ruta D7: V ──▶ W ──▶ Y directo; X7: V ──▶ W, más rápido, alcanza un D7 anterior en W
   "Hospital Sur" no tiene rutas y está lejos (prueba el orden de búsqueda)
 """
 
@@ -49,6 +50,9 @@ H,900A01_TM,Hospital Sur,4.7000,-74.0500,0,
 M1,901A01_TM,Barrio Montevideo,4.8000,-74.0000,0,
 M2,902A01_TM,Arborizadora Alta,4.8100,-74.0100,0,
 P,903A01_TM,Enlace Norte,4.64269,-74.1400,0,
+V,904A01_TM,Villa Rápida,4.9000,-74.2000,0,
+W,905A01_TM,Cruce Rápido,4.9100,-74.2000,0,
+Y,906A01_TM,Yerbabuena Final,4.9200,-74.2000,0,
 """,
     "routes.txt": """route_id,agency_id,route_short_name,route_long_name,route_type,route_color
 R1,1,B1,Universo,3,ff0000
@@ -64,6 +68,8 @@ R10,3,Z9,Hospital Kennedy por el Rodeo,3,0000ff
 R11,3,HK635,K635 Montevideo || H635 Arborizadora Alta,3,0000ff
 R13,3,K635,Montevideo Express,3,0000ff
 R12,3,AC153,A153 Centro || C153 Suba La Gaitana Ciclovía,3,0000ff
+R14,3,D7,Yerbabuena,3,0000ff
+R15,3,X7,Cruce Rápido,3,0000ff
 """,
     "trips.txt": """route_id,service_id,trip_id,trip_headsign
 R1,1,b1_0700,
@@ -85,6 +91,9 @@ R10,1,z9_0702,
 R11,1,hk635_0600,
 R13,1,k635x,
 R12,4,ac153_dom,
+R14,1,d7_1300,
+R14,1,d7_1310,
+R15,1,x7_1302,
 """,
     "stop_times.txt": """trip_id,arrival_time,departure_time,stop_id,stop_sequence
 b1_0700,07:00:00,07:00:00,S1,1
@@ -132,6 +141,14 @@ k635x,06:30:00,06:30:00,M1,1
 k635x,06:40:00,06:40:00,M2,2
 ac153_dom,08:00:00,08:00:00,M2,1
 ac153_dom,08:25:00,08:25:00,M1,2
+d7_1300,13:00:00,13:00:00,V,1
+d7_1300,13:08:00,13:08:00,W,2
+d7_1300,13:15:00,13:15:00,Y,3
+d7_1310,13:10:00,13:10:00,V,1
+d7_1310,13:18:00,13:18:00,W,2
+d7_1310,13:25:00,13:25:00,Y,3
+x7_1302,13:02:00,13:02:00,V,1
+x7_1302,13:05:00,13:05:00,W,2
 """,
     "frequencies.txt": """trip_id,start_time,end_time,headway_secs
 cable,05:00:00,08:00:00,600

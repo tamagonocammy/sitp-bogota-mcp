@@ -28,8 +28,8 @@ def test_parse_when_12h_clock():
 def test_build_counts(transit):
     info = transit.info()
     assert info["estaciones"] == 3
-    assert info["paraderos"] == 14
-    assert info["rutas"] == 13
+    assert info["paraderos"] == 17
+    assert info["rutas"] == 15
 
 
 def test_search_groups_vagones_under_station(transit):
@@ -153,6 +153,13 @@ def test_plan_service_day_after_midnight(transit):
     assert plan["tramos"][0]["proxima_salida_programada"] == "00:20"
     assert plan["llegada_estimada"] == f"{TUESDAY} 00:35"
     assert plan["tiempo_total_estimado_min"] == 25
+
+
+def test_no_transfer_onto_direct_route(transit):
+    # D7 va directo de V a Y (sale 13:10, llega 13:25). "X7 hasta W y luego el D7 de
+    # las 13:00" llega antes, pero no tiene sentido ofrecerlo: es la misma ruta.
+    res = transit.plan_trip("Villa Rápida", "Yerbabuena Final", fecha=TUESDAY, hora="13:01")
+    assert [[t["ruta"] for t in o["tramos"]] for o in res["opciones"]] == [["D7"]]
 
 
 def test_plan_frequency_not_exact(transit):
