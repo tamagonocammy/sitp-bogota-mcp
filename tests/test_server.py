@@ -24,7 +24,8 @@ def test_stdio_server_end_to_end(db_file, tmp_path):
         async with Client(params) as client:
             tools = {t.name for t in (await client.list_tools()).tools}
             assert tools == {"buscar_paraderos", "paraderos_cercanos", "rutas_en_paradero",
-                             "info_ruta", "proximos_buses", "planear_viaje", "info_datos"}
+                             "info_ruta", "proximos_buses", "planear_viaje", "info_datos",
+                             "alertas_servicio"}
             res = await client.call_tool("buscar_paraderos", {"texto": "trebol"})
             assert not res.is_error
             payload = res.structured_content or json.loads(res.content[0].text)

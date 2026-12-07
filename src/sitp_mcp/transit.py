@@ -13,7 +13,7 @@ from math import ceil
 from pathlib import Path
 
 from .gtfs_db import readonly_uri
-from .realtime import RealtimeClient
+from .realtime import Alert, RealtimeClient, ServiceAlerts
 from .text import haversine_m, normalize, route_key, secs_to_hhmm, walk_minutes
 
 BOGOTA = timezone(timedelta(hours=-5), "America/Bogota")  # Colombia no tiene horario de verano
@@ -25,6 +25,7 @@ MAX_TRANSFER_WALK = 300      # metros entre paraderos para hacer transbordo
 ORIGIN_RADIUS = 600          # metros alrededor de una coordenada de origen/destino
 SLOW_FACTOR = 1.5            # no ofrecer opciones que tarden más de 1.5× la mejor...
 SLOW_MARGIN = 15 * 60        # ...salvo que la diferencia sea de menos de 15 min
+ALERT_MIN_SPAN = 5 * 60      # un periodo de alerta más corto que esto no tiene fin real
 
 AGENCY_LABEL = {
     "1": "TransMilenio troncal",
@@ -413,7 +414,11 @@ class Transit:
                 "horario": schedule,
                 "variantes_de_recorrido": len(pids),
             })
-        return {"ruta": ref, "sentidos_o_variantes": variants}
+        out = {"ruta": ref, "sentidos_o_variantes": variants}
+        alerts = self.alerts_for(route_ids={v["route_id"] for v in variants})
+        if alerts:
+            out["alertas_vigentes"] = alerts
+        return out
 
     # ------------------------------------------------------------------ horarios
     def active_services(self, d: date) -> set[str]:
@@ -546,6 +551,11 @@ class Transit:
             out["tiempo_real"] = ("disponible" if rt and rt.ok else
                                   f"no disponible ({rt.error if rt else 'sin datos'}); "
                                   "se muestran horarios programados")
+            shown_routes = {d["route_id"] for d in deps}
+            alerts = self.alerts_for(route_ids=shown_routes,
+                                     stop_ids=self._stops_with_parents(stop_ids))
+            if alerts:
+                out["alertas"] = alerts
         if not shown:
             out["nota"] = "No hay salidas programadas en esa ventana de tiempo."
         if place.note:
@@ -699,6 +709,107 @@ class Transit:
             label["frecuencia_seg"] = leg.frequency
         return label
 
+    # ------------------------------------------------------------------ alertas
+    def _alert_info(self, a: Alert) -> dict:
+        starts = [s for s, _ in a.periods if s]
+        # El feed de TransMilenio suele poner el fin segundos después del inicio
+        # (registra cuándo se publicó, no cuánto dura). Solo mostramos fines reales.
+        ends = [e for s, e in a.periods if e and (s is None or e - s > ALERT_MIN_SPAN)]
+        out: dict = {"titulo": a.header or a.description or "(sin título)"}
+        if a.description and a.description != a.header:
+            out["detalle"] = a.description
+        if a.effect:
+            out["efecto"] = a.effect
+        if a.cause:
+            out["causa"] = a.cause
+        if starts:
+            out["desde"] = datetime.fromtimestamp(min(starts), BOGOTA).strftime("%Y-%m-%d %H:%M")
+        if ends:
+            out["hasta"] = datetime.fromtimestamp(max(ends), BOGOTA).strftime("%Y-%m-%d %H:%M")
+        routes = []
+        for rid in a.route_ids:
+            if rid in self.routes:
+                routes.append(self.routes[rid]["display"])
+            else:
+                routes.append(f"id {rid} (no está en el GTFS publicado)")
+        if routes:
+            out["rutas"] = list(dict.fromkeys(routes))
+        stops = []
+        for sid in a.stop_ids:
+            s = self.stops.get(sid)
+            stops.append({"id": sid} if s is None else
+                         {"id": sid, "nombre": s.name} | ({"codigo": s.code} if s.code else {}))
+        if stops:
+            out["paraderos"] = stops
+        if a.url:
+            out["url"] = a.url
+        return out
+
+    def _current_alerts(self) -> tuple[ServiceAlerts, list[Alert]]:
+        """Alertas del feed que no han vencido, de la más reciente a la más antigua."""
+        feed = self.realtime.service_alerts()
+        if not feed.ok:
+            return feed, []
+        now = bogota_now().timestamp()
+        alive = []
+        for a in feed.alerts:
+            ends = [e for s, e in a.periods if e and (s is None or e - s > ALERT_MIN_SPAN)]
+            if ends and max(ends) < now:
+                continue
+            alive.append(a)
+        alive.sort(key=lambda a: -max((s for s, _ in a.periods if s), default=0))
+        return feed, alive
+
+    @staticmethod
+    def _alerts_status(feed: ServiceAlerts) -> str:
+        return "disponible" if feed.ok else f"no disponible ({feed.error})"
+
+    def _stops_with_parents(self, stop_ids) -> set[str]:
+        out = set(stop_ids)
+        for sid in stop_ids:
+            s = self.stops.get(sid)
+            if s and s.parent:
+                out.add(s.parent)
+        return out
+
+    def alerts_for(self, route_ids: set[str] | None = None,
+                   stop_ids: set[str] | None = None, limit: int = 5) -> list[dict] | None:
+        """Alertas vigentes que tocan alguna de esas rutas o paraderos (None si no hay feed)."""
+        feed, alerts = self._current_alerts()
+        if not feed.ok:
+            return None
+        route_ids, stop_ids = route_ids or set(), stop_ids or set()
+        hits = [a for a in alerts
+                if route_ids.intersection(a.route_ids) or stop_ids.intersection(a.stop_ids)]
+        return [self._alert_info(a) for a in hits[:limit]]
+
+    def service_alerts(self, ruta: str | None = None, paradero: str | None = None,
+                       limite: int = 30) -> dict:
+        feed, alerts = self._current_alerts()
+        out: dict = {"estado": self._alerts_status(feed)}
+        if ruta:
+            try:
+                rids = set(self.find_routes(ruta))
+            except NotFound:
+                # Acepta también el route_id crudo del feed (muchos no están en el GTFS).
+                if not any(ruta.strip() in a.route_ids for a in alerts):
+                    raise
+                rids = {ruta.strip()}
+            alerts = [a for a in alerts if rids.intersection(a.route_ids)]
+            out["ruta"] = ruta
+        if paradero:
+            place = self.resolve_place(paradero)
+            sids = self._stops_with_parents(place.stops)
+            alerts = [a for a in alerts if sids.intersection(a.stop_ids)]
+            out["paradero"] = place.label
+            if place.note:
+                out["aviso"] = place.note
+        out["total"] = len(alerts)
+        out["alertas"] = [self._alert_info(a) for a in alerts[:limite]]
+        if feed.ok and not alerts:
+            out["nota"] = "No hay alertas vigentes" + (" para esa consulta." if ruta or paradero else ".")
+        return out
+
     def info(self) -> dict:
         return {
             "fuente": "GTFS estático oficial de TransMilenio S.A. (Portal de Datos Abiertos)",
@@ -709,4 +820,5 @@ class Transit:
             "estaciones": sum(1 for s in self.stops.values() if s.location_type == 1),
             "rutas": len(self.routes),
             "tiempo_real_url": self.realtime.url if self.realtime.enabled else None,
+            "alertas_url": self.realtime.alerts_url if self.realtime.alerts_enabled else None,
         }

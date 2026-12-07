@@ -24,7 +24,8 @@ Cubre **todo el SITP**: troncales, alimentadores, rutas duales, zonales urbanas,
 | `info_ruta` | Recorrido, tipo, primer y último bus y frecuencia promedio de una ruta. Acepta el código que dice el bus, también en las rutas zonales en pareja (`K635` o `H635`, que el GTFS publica como `HK635`). |
 | `proximos_buses` | Próximas salidas de un paradero. Usa el **GTFS Realtime** oficial cuando está disponible y, si no, el horario programado. |
 | `planear_viaje` | Rutas directas o con un transbordo entre dos lugares (nombres, códigos o `lat,lon`), con salida por tramo, espera, caminatas y llegada estimada según el horario. |
-| `info_datos` | Versión del GTFS cargada y estado del tiempo real. |
+| `alertas_servicio` | Alertas de servicio vigentes (desvíos, cierres, demoras) del feed oficial, filtrables por ruta o paradero. `proximos_buses` e `info_ruta` también muestran las que los afectan. |
+| `info_datos` | Versión del GTFS cargada y estado del tiempo real y de las alertas. |
 
 ## Ejemplos reales
 
@@ -157,13 +158,15 @@ En JSON las barras invertidas van dobles (`\\`); también puedes usar `/` (`C:/U
 
 - **GTFS estático:** el servidor busca automáticamente la versión más reciente en el [Portal de Datos Abiertos de TransMilenio](https://datosabiertos-transmilenio.hub.arcgis.com/) (se publica cada pocas semanas). Para actualizar: `sitp-mcp-update --force`.
 - **GTFS Realtime:** `https://gis.transmilenio.gov.co/gtfs/tripupdate.pb` ([anunciado en noviembre de 2026](https://bogota.gov.co/mi-ciudad/movilidad/2026-11/transmilenio-conecta-la-operacion-del-sistema-con-tecnologia-bogota)). Al 9 de noviembre de 2026 los feeds (`tripupdate.pb`, `vehiclepos.pb`, `serviceAlerts.pb`) responden `HTTP 500` incluso desde Bogotá. Mientras no funcionen, el servidor usa los horarios programados y lo indica en cada respuesta (`"fuente": "horario programado"`). Cuando el feed vuelva, se usa solo, sin cambiar nada.
+- **Alertas de servicio:** `https://gis.transmilenio.gov.co/gtfs/serviceAlerts.pb`. Muchas alertas traen ids de ruta que no están en el GTFS publicado; en ese caso se muestra el id y los paraderos afectados (esos sí coinciden). Se descartan las alertas cuyo periodo ya terminó; los periodos de pocos segundos que publica el feed se toman como hora de publicación, no como fin.
 - La base local se guarda en `~/.sitp-mcp/` (≈550 MB; en Windows, `C:\Users\tu-usuario\.sitp-mcp`). Cambia la carpeta con `SITP_MCP_DATA`.
 
 | Variable | Para qué |
 |---|---|
 | `SITP_MCP_DATA` | Carpeta de la base local (por defecto `~/.sitp-mcp`). |
 | `SITP_RT_TRIP_UPDATES_URL` | URL alternativa del feed de tiempo real. |
-| `SITP_RT_DISABLE=1` | Desactiva el tiempo real. |
+| `SITP_RT_ALERTS_URL` | URL alternativa del feed de alertas de servicio. |
+| `SITP_RT_DISABLE=1` | Desactiva el tiempo real y las alertas. |
 
 En Claude Desktop, las variables se agregan con `"env": {"SITP_MCP_DATA": "..."}` junto a `"args"`.
 
@@ -195,4 +198,4 @@ Las pruebas usan un GTFS miniatura inventado (`tests/conftest.py`), así que no 
 
 ### English
 
-MCP server for Bogotá's public transport (SITP / TransMilenio) built on TransMilenio's official open GTFS and GTFS-Realtime feeds. Tools: stop search, nearby stops, routes at a stop, route info, next departures (realtime with schedule fallback) and trip planning with up to one transfer. Install with `uv sync && uv run sitp-mcp-update`, then add `uv run sitp-mcp` to your MCP client. MIT licensed.
+MCP server for Bogotá's public transport (SITP / TransMilenio) built on TransMilenio's official open GTFS and GTFS-Realtime feeds. Tools: stop search, nearby stops, routes at a stop, route info, next departures (realtime with schedule fallback), service alerts and trip planning with up to one transfer. Install with `uv sync && uv run sitp-mcp-update`, then add `uv run sitp-mcp` to your MCP client. MIT licensed.

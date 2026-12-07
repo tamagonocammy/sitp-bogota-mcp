@@ -190,4 +190,4 @@ def transit(db_file):
     from sitp_mcp.realtime import RealtimeClient
     from sitp_mcp.transit import Transit
 
-    return Transit(db_file, realtime=RealtimeClient(url=""))
+    return Transit(db_file, realtime=RealtimeClient(url="", alerts_url=""))

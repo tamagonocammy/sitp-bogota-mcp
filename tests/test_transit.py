@@ -192,7 +192,7 @@ def test_realtime_overrides_schedule(db_file, tmp_path, monkeypatch):
 
     monkeypatch.setattr(transit_mod, "bogota_now",
                         lambda: datetime(2026, 11, 10, 6, 58, tzinfo=BOGOTA))
-    t = Transit(db_file, realtime=RealtimeClient(url=pb.as_uri()))
+    t = Transit(db_file, realtime=RealtimeClient(url=pb.as_uri(), alerts_url=""))
     res = t.next_departures("Sol")
     assert res["tiempo_real"] == "disponible"
     assert [(d["hora"], d["fuente"]) for d in res["proximos"]] == [("07:04", "tiempo real")]
@@ -203,7 +203,7 @@ def test_realtime_failure_falls_back(db_file, tmp_path, monkeypatch):
     bad.write_bytes(b"<html>500 - Internal server error</html>")
     monkeypatch.setattr(transit_mod, "bogota_now",
                         lambda: datetime(2026, 11, 10, 6, 58, tzinfo=BOGOTA))
-    t = Transit(db_file, realtime=RealtimeClient(url=bad.as_uri()))
+    t = Transit(db_file, realtime=RealtimeClient(url=bad.as_uri(), alerts_url=""))
     res = t.next_departures("Sol")
     assert res["tiempo_real"].startswith("no disponible")
     assert res["proximos"][0]["fuente"] == "horario programado"
@@ -309,3 +309,85 @@ def test_paired_route_label_everywhere(transit):
     assert deps["proximos"][0]["ruta"] == "K635 · H635"
     with pytest.raises(NotFound):
         transit.route_info("K636")
+
+
+def _alerts_feed(tmp_path):
+    from google.transit import gtfs_realtime_pb2 as rt
+
+    def ts(h, m):
+        return int(datetime(2026, 11, 10, h, m, tzinfo=BOGOTA).timestamp())
+
+    feed = rt.FeedMessage()
+    feed.header.gtfs_realtime_version = "2.0"
+    # Desvío de la 10-1 en B; el fin a 2 s del inicio (así lo publica TransMilenio).
+    a = feed.entity.add(id="obras").alert
+    a.header_text.translation.add(text="Obras Cll 38", language="es")
+    a.description_text.translation.add(text="Novedad en la operacion en linea R2")
+    a.effect, a.cause = rt.Alert.DETOUR, rt.Alert.CONSTRUCTION
+    a.active_period.add(start=ts(6, 50), end=ts(6, 50) + 2)
+    a.informed_entity.add(route_id="R2")
+    a.informed_entity.add(stop_id="B")
+    # Ruta que no está en el GTFS publicado, en un vagón de la estación Sol.
+    b = feed.entity.add(id="marcha").alert
+    b.header_text.translation.add(text="manifestaciones")
+    b.active_period.add(start=ts(6, 55))
+    b.informed_entity.add(route_id="99999")
+    b.informed_entity.add(stop_id="S1")
+    # Ya vencida: tiene un fin real antes de la hora de consulta.
+    c = feed.entity.add(id="vieja").alert
+    c.header_text.translation.add(text="Cierre de madrugada")
+    c.active_period.add(start=ts(4, 0), end=ts(6, 0))
+    c.informed_entity.add(route_id="R2")
+    pb = tmp_path / "alerts.pb"
+    pb.write_bytes(feed.SerializeToString())
+    return pb
+
+
+@pytest.fixture()
+def alerting(db_file, tmp_path, monkeypatch):
+    monkeypatch.setattr(transit_mod, "bogota_now",
+                        lambda: datetime(2026, 11, 10, 6, 58, tzinfo=BOGOTA))
+    rt = RealtimeClient(url="", alerts_url=_alerts_feed(tmp_path).as_uri())
+    return Transit(db_file, realtime=rt)
+
+
+def test_service_alerts_all(alerting):
+    res = alerting.service_alerts()
+    assert res["estado"] == "disponible" and res["total"] == 2
+    newest, obras = res["alertas"]
+    assert newest["titulo"] == "manifestaciones" and newest["desde"] == "2026-11-10 06:55"
+    assert newest["rutas"] == ["id 99999 (no está en el GTFS publicado)"]
+    assert newest["paraderos"] == [{"id": "S1", "nombre": "Sol T1", "codigo": "F001"}]
+    assert obras["efecto"] == "desvío" and obras["causa"] == "obras"
+    assert obras["rutas"] == ["10-1"] and "hasta" not in obras
+    assert obras["detalle"].startswith("Novedad")
+
+
+def test_service_alerts_filters(alerting):
+    assert [a["titulo"] for a in alerting.service_alerts(ruta="10-1")["alertas"]] == ["Obras Cll 38"]
+    assert alerting.service_alerts(ruta="99999")["total"] == 1
+    # Una estación incluye sus vagones.
+    assert [a["titulo"] for a in alerting.service_alerts(paradero="Estación Sol")["alertas"]] \
+        == ["manifestaciones"]
+    none = alerting.service_alerts(paradero="Hospital Kennedy")
+    assert none["total"] == 0 and none["nota"].startswith("No hay alertas")
+    with pytest.raises(NotFound):
+        alerting.service_alerts(ruta="XX99")
+
+
+def test_alerts_embedded(alerting):
+    assert [a["titulo"] for a in alerting.next_departures("Sol")["alertas"]] == ["manifestaciones"]
+    assert [a["titulo"] for a in alerting.next_departures("Br. Alamos")["alertas"]] == ["Obras Cll 38"]
+    assert [a["titulo"] for a in alerting.route_info("10-1")["alertas_vigentes"]] == ["Obras Cll 38"]
+    assert "alertas_vigentes" not in alerting.route_info("Z2")
+    # Con hora explícita no es una consulta en vivo: no se mezclan alertas.
+    assert "alertas" not in alerting.next_departures("Sol", hora="07:00")
+
+
+def test_alerts_feed_down(db_file, tmp_path):
+    bad = tmp_path / "bad.pb"
+    bad.write_bytes(b"<html>500 - Internal server error</html>")
+    t = Transit(db_file, realtime=RealtimeClient(url="", alerts_url=bad.as_uri()))
+    res = t.service_alerts()
+    assert res["estado"].startswith("no disponible") and res["alertas"] == []
+    assert "alertas_vigentes" not in t.route_info("10-1")

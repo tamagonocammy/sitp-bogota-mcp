@@ -28,6 +28,8 @@ Consejos:
 - Las estaciones troncales agrupan varios vagones; usa la estación completa.
 - Las horas son de Bogotá (UTC-5). Si no se da hora, se usa la actual.
 - Los tiempos de viaje son estimados con el horario programado.
+- Para desvíos, cierres y novedades en la operación usa `alertas_servicio`;
+  `proximos_buses` e `info_ruta` también incluyen las alertas que los afectan.
 """
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
@@ -157,12 +159,31 @@ def planear_viaje(
 
 
 @server.tool(annotations=READ_ONLY)
+def alertas_servicio(ruta: str | None = None, paradero: str | None = None,
+                     limite: int = 30) -> dict:
+    """Alertas de servicio vigentes de TransMilenio/SITP: desvíos, cierres, demoras.
+
+    Vienen del feed oficial de alertas (GTFS Realtime). Sin filtros devuelve todas,
+    de la más reciente a la más antigua. `ruta` filtra por código ("C154", "GK542")
+    o por el id numérico que trae la alerta; `paradero` por nombre, código o id
+    (una estación incluye todos sus vagones). Cada alerta trae título, detalle,
+    desde cuándo, rutas y paraderos afectados. Si el feed no responde, `estado`
+    lo indica y la lista viene vacía.
+    """
+    return _call(transit().service_alerts, ruta=ruta, paradero=paradero,
+                 limite=max(1, min(limite, 100)))
+
+
+@server.tool(annotations=READ_ONLY)
 def info_datos() -> dict:
-    """Versión del GTFS usada, fecha de construcción y estado del tiempo real."""
+    """Versión del GTFS usada, fecha de construcción y estado del tiempo real y las alertas."""
     t = transit()
     info = t.info()
     rt = t.realtime.trip_updates()
     info["tiempo_real_estado"] = "disponible" if rt.ok else f"no disponible ({rt.error})"
+    alerts = t.realtime.service_alerts()
+    info["alertas_estado"] = (f"disponible ({len(alerts.alerts)} en el feed)" if alerts.ok
+                              else f"no disponible ({alerts.error})")
     return info
 
 
